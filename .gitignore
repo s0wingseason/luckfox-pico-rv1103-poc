@@ -1,0 +1,15 @@
+# Avoid committing large binary blobs or OS junk
+tools/*.exe
+tools/rkbin/bin/
+tools/rkbin/tools/
+tools/rkbin/*.bin
+tools/rkbin/*.img
+tools/flash_head.bin
+*.zip
+*.7z
+*.img
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+.env
