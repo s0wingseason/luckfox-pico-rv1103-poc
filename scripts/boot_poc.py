@@ -27,8 +27,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LOADER = ROOT / "dist" / "rv1103_hello_lafvin_loader.bin"
 WIN_UPGRADE_TOOL = ROOT / "tools" / "upgrade_tool.exe"
 
-ROCKCHIP_VID = 0x2207
-RV1103_PID   = 0x110C
+ROCKCHIP_VID  = 0x2207
+RV1103_PIDS   = (0x110C, 0x320C)  # 0x110C in Maskrom/patched usbplug; 0x320C in generic RockUSB MSC descriptor
 MAX_LOADER_BYTES = 4 * 1024 * 1024
 
 # Rockchip custom CRC-32 table (poly 0x04C10DB7, init 0, from rkdeveloptool crc.cpp)
@@ -194,12 +194,16 @@ def parse_ldr_entries(ldr_bytes: bytes) -> list[dict]:
     groups = [(c471, o471, s471, 1), (c472, o472, s472, 2), (cldr, oldr, sldr, 4)]
     entries: list[dict] = []
     payload_floor = len(ldr_bytes) - 4
+    table_end = hdr_size
+    for count, table_off, esize, _ in groups:
+        if count > 0:
+            if esize != 57 or table_off < hdr_size or table_off + count * 57 > payload_floor:
+                raise ValueError("Corrupt LDR entry table bounds")
+            table_end = max(table_end, table_off + count * 57)
 
-    for count, table_off, esize, expected_type in groups:
+    for count, table_off, _esize, expected_type in groups:
         if count == 0:
             continue
-        if esize != 57 or table_off < hdr_size or table_off + count * 57 > payload_floor:
-            raise ValueError("Corrupt LDR entry table bounds")
         for idx in range(count):
             off = table_off + idx * 57
             rec_sz, etype = struct.unpack_from("<BI", ldr_bytes, off)
@@ -208,7 +212,7 @@ def parse_ldr_entries(ldr_bytes: bytes) -> list[dict]:
             raw_name = ldr_bytes[off + 5 : off + 45]
             name = raw_name.decode("utf-16le", errors="ignore").split("\x00", 1)[0]
             doff, dsize, ddelay = struct.unpack_from("<III", ldr_bytes, off + 45)
-            if dsize == 0 or doff < hdr_size or (doff + dsize) > payload_floor:
+            if dsize == 0 or doff < table_end or (doff + dsize) > payload_floor:
                 raise ValueError(f"Invalid data bounds for entry {name!r}: off={doff} size={dsize}")
             blob = ldr_bytes[doff : doff + dsize]
             if rc4_off_flag == 0 and etype in (1, 2) and name != "UsbHead":
@@ -256,42 +260,75 @@ def _find_pyusb_backend():
     return None
 
 
+def _find_rockchip_usb_device(usb_core, backend):
+    """Find connected Rockchip RV1103/RV1106 device across both Maskrom (0x110C) and RockUSB (0x110C/0x320C) PIDs."""
+    return usb_core.find(
+        backend=backend,
+        custom_match=lambda d: getattr(d, "idVendor", 0) == ROCKCHIP_VID and getattr(d, "idProduct", 0) in RV1103_PIDS,
+    )
+
+
 def _is_rockusb_loader_mode(dev) -> bool:
-    """Return True if 2207:110c is already running usbplug (Bulk endpoints present) rather than Maskrom (EP0 only)."""
+    """
+    Return True if device is running usbplug (RockUSB Bulk interface) rather than BootROM Maskrom (EP0 only).
+    Inspects static configuration descriptor `dev[0]` first so it works reliably even when macOS/Linux leaves
+    a vendor-class (0xFF) device unconfigured (`bConfigurationValue == 0`) and `bcdDevice == 0x0100`.
+    """
+    if getattr(dev, "idProduct", 0) == 0x320C:
+        return True
     try:
-        cfg = dev.get_active_configuration()
-        intf = cfg[(0, 0)]
-        if intf.bNumEndpoints >= 2:
-            return True
+        intf = dev[0][(0, 0)]
+        return intf.bNumEndpoints >= 2
     except Exception:
         pass
-    return getattr(dev, "bcdDevice", 0x0100) != 0x0100
+    try:
+        cfg = dev.get_active_configuration()
+        return cfg[(0, 0)].bNumEndpoints >= 2
+    except Exception:
+        return False
 
 
 def _send_pyusb_rockusb_reset(dev, subcode: int = 0) -> None:
-    """Send 31-byte RockUSB Bulk-Only Transport CBW DEVICE_RESET (0xFF) to running usbplug."""
+    """Configure/claim interface safely on macOS/Linux and send 31-byte RockUSB Bulk CBW DEVICE_RESET (0xFF)."""
     import usb.util  # type: ignore
 
-    cfg = dev.get_active_configuration()
-    intf = cfg[(0, 0)]
-    ep_out = usb.util.find_descriptor(
-        intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT
-    )
-    ep_in = usb.util.find_descriptor(
-        intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN
-    )
-    if ep_out is None:
-        raise RuntimeError("RockUSB Bulk OUT endpoint not found for soft-reset")
+    try:
+        if hasattr(dev, "is_kernel_driver_active") and dev.is_kernel_driver_active(0):
+            dev.detach_kernel_driver(0)
+    except Exception:
+        pass
 
-    # 31-byte CBW: 'USBC' (0x43425355), tag, xfer_len=0, flags=0, lun=0, cb_len=6, cb=[0xFF, subcode, ...]
-    cbw = struct.pack("<IIIBBB16s", 0x43425355, 0x52563131, 0, 0x00, 0x00, 0x06, bytes([0xFF, subcode]) + b"\x00" * 14)
-    ep_out.write(cbw, timeout=2000)
-    if ep_in is not None:
+    try:
+        cfg = dev.get_active_configuration()
+    except Exception:
+        dev.set_configuration()
+        cfg = dev.get_active_configuration()
+
+    intf = cfg[(0, 0)]
+    usb.util.claim_interface(dev, intf.bInterfaceNumber)
+    try:
+        ep_out = usb.util.find_descriptor(
+            intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT
+        )
+        ep_in = usb.util.find_descriptor(
+            intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN
+        )
+        if ep_out is None:
+            raise RuntimeError("RockUSB Bulk OUT endpoint not found for soft-reset")
+
+        cbw = struct.pack("<IIIBBB16s", 0x43425355, 0x52563131, 0, 0x00, 0x00, 0x06, bytes([0xFF, subcode]) + b"\x00" * 14)
+        ep_out.write(cbw, timeout=2000)
+        if ep_in is not None:
+            try:
+                ep_in.read(13, timeout=1000)
+            except Exception:
+                pass
+    finally:
         try:
-            ep_in.read(13, timeout=1000)
+            usb.util.release_interface(dev, intf.bInterfaceNumber)
         except Exception:
             pass
-    usb.util.dispose_resources(dev)
+        usb.util.dispose_resources(dev)
 
 
 def boot_via_windows_upgrade_tool(loader: Path, do_reset: bool) -> int:
@@ -396,20 +433,20 @@ def boot_via_pyusb_maskrom(loader: Path, do_reset: bool = False) -> int:
         return 1
 
     entries = parse_ldr_entries(loader.read_bytes())
-    dev = usb.core.find(idVendor=ROCKCHIP_VID, idProduct=RV1103_PID, backend=backend)
+    dev = _find_rockchip_usb_device(usb.core, backend)
     if dev is None:
-        print("ERROR: USB device 2207:110c not found. Plug Luckfox Pico via USB-C.", file=sys.stderr)
+        print("ERROR: Rockchip USB device (2207:110c / 2207:320c) not found. Plug Luckfox Pico via USB-C.", file=sys.stderr)
         return 2
 
     # If usbplug/PoC is ALREADY running in DDR2 RAM, soft-reset over RockUSB Bulk first!
     if _is_rockusb_loader_mode(dev):
-        print("Detected running RockUSB Loader (SerialNo=rockchip); sending Bulk ResetDevice (0xFF)...")
+        print(f"Detected running RockUSB Loader (2207:{dev.idProduct:04x}); sending Bulk ResetDevice (0xFF)...")
         _send_pyusb_rockusb_reset(dev, subcode=0)
         dev = None
         deadline = time.monotonic() + 6.0
         while time.monotonic() < deadline:
             time.sleep(0.4)
-            cand = usb.core.find(idVendor=ROCKCHIP_VID, idProduct=RV1103_PID, backend=backend)
+            cand = _find_rockchip_usb_device(usb.core, backend)
             if cand is not None and not _is_rockusb_loader_mode(cand):
                 dev = cand
                 break
@@ -440,12 +477,12 @@ def boot_via_pyusb_maskrom(loader: Path, do_reset: bool = False) -> int:
 
     usb.util.dispose_resources(dev)
 
-    # Confirm post-boot re-enumeration into running usbplug/PoC (`bNumEndpoints >= 2`)
+    # Confirm post-boot re-enumeration into running usbplug/PoC (`bNumEndpoints >= 2`, PID 0x110C or 0x320C)
     deadline = time.monotonic() + 5.0
     booted = False
     while time.monotonic() < deadline:
         time.sleep(0.4)
-        post = usb.core.find(idVendor=ROCKCHIP_VID, idProduct=RV1103_PID, backend=backend)
+        post = _find_rockchip_usb_device(usb.core, backend)
         if post is not None and _is_rockusb_loader_mode(post):
             booted = True
             usb.util.dispose_resources(post)

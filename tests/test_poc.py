@@ -92,7 +92,7 @@ class TestCode472PatcherAndMemorySafety(unittest.TestCase):
 
     def test_build_relocator_stub_works_and_rejects_invalid_lengths(self) -> None:
         stub = patch_usbplug.build_relocator_stub(64)
-        self.assertEqual(len(stub), 64)
+        self.assertEqual(len(stub), 72)
         with self.assertRaises(ValueError):
             patch_usbplug.build_relocator_stub(0)
         with self.assertRaises(ValueError):
@@ -176,6 +176,7 @@ class TestRockchipProtocolAndLdrContainer(unittest.TestCase):
 
             class FakeIntf:
                 def __init__(self, num_eps: int):
+                    self.bInterfaceNumber = 0
                     self.bNumEndpoints = num_eps
                     self._eps = [FakeEp(0x01), FakeEp(0x81)] if num_eps >= 2 else []
 
@@ -190,27 +191,51 @@ class TestRockchipProtocolAndLdrContainer(unittest.TestCase):
                     return self._intf
 
             class FakeDev:
-                def __init__(self, num_eps: int, bcd: int):
+                def __init__(self, pid: int, num_eps: int, bcd: int, configured: bool = True):
+                    self.idVendor = 0x2207
+                    self.idProduct = pid
                     self._cfg = FakeCfg(num_eps)
                     self.bcdDevice = bcd
+                    self._configured = configured
                     self.bus = 1
                     self.address = 5
 
+                def __getitem__(self, idx: int):
+                    if idx != 0:
+                        raise IndexError(idx)
+                    return self._cfg
+
+                def set_configuration(self):
+                    self._configured = True
+
                 def get_active_configuration(self):
+                    if not self._configured:
+                        raise RuntimeError("USBError: Device is unconfigured (bConfigurationValue == 0)")
                     return self._cfg
 
                 def ctrl_transfer(self, bmReq, bReq, wVal, wIdx, data, timeout=0):
                     ctrl_calls.append((bmReq, bReq, wVal, wIdx, bytes(data)))
                     return len(data)
 
-            # Sequence of USB enumerations:
-            #   1) Initially running usbplug (2 bulk endpoints) -> triggers Bulk ResetDevice (0xFF)
-            #   2) Re-enumerated in Maskrom (0 bulk endpoints, bcd=0x0100) -> receives 0x0471 & 0x0472
-            #   3) Post-boot re-enumerated in running PoC mode (2 bulk endpoints) -> verified SUCCESS!
-            find_seq = [FakeDev(2, 0x0200), FakeDev(0, 0x0100), FakeDev(2, 0x0200)]
+            # Sequence of realistic macOS USB enumerations (R2-S1-01 & R2-S2-01 regression lock):
+            #   1) Initially running usbplug as unconfigured vendor-class 0x2207:0x320C, bcdDevice=0x0100!
+            #   2) Re-enumerated in Maskrom as 0x2207:0x110C (0 bulk endpoints, bcd=0x0100)
+            #   3) Post-boot re-enumerated as unconfigured 0x2207:0x320C (2 bulk endpoints, bcd=0x0100)
+            find_seq = [
+                FakeDev(0x320C, 2, 0x0100, configured=False),
+                FakeDev(0x110C, 0, 0x0100, configured=False),
+                FakeDev(0x320C, 2, 0x0100, configured=False),
+            ]
+
+            def fake_find(**kw):
+                cand = find_seq.pop(0)
+                matcher = kw.get("custom_match")
+                if matcher is not None and not matcher(cand):
+                    return None
+                return cand
 
             fake_usb_core = mock.MagicMock()
-            fake_usb_core.find.side_effect = lambda **kw: find_seq.pop(0)
+            fake_usb_core.find.side_effect = fake_find
 
             fake_usb_util = mock.MagicMock()
             fake_usb_util.ENDPOINT_OUT = 0x00

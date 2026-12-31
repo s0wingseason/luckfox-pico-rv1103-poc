@@ -8,10 +8,10 @@ Architecture:
      QSAK download-completeness check, MMU/D-cache/I-cache disable, .data/.bss
      relocation, and stack setup all complete BEFORE any custom code executes.
   2. Patches usbplug's tail jump at 0x0294 (`ldr pc, [0x02e0]`) to branch to
-     0x00010000, where our 64-byte stage-0 relocator copies `hello_lafvin.bin`
-     (0x00010040 -> 0x03500000) using unsigned `blo`, invalidates I-cache &
-     branch predictor (`ICIALLU` + `BPIALL` + `DSB` + `ISB`), and jumps to
-     usbplug's Thumb-2 `main()` (`0x0300aa45`).
+     0x00010000, where our 72-byte stage-0 relocator copies `hello_lafvin.bin`
+     (0x00010048 -> 0x03500000) using unsigned `blo`, executes full ARMv7-A
+     cache/pipeline barriers (`DSB` -> `ICIALLU` + `BPIALL` -> `DSB` -> `ISB`),
+     and jumps to usbplug's Thumb-2 `main()` (`0x0300aa45`).
   3. Patches usbplug's idle poll at 0x03006ea4 (`bl 0x0300a4ac`) to Thumb-2
      `blx 0x03500000` (`_poc_start`).
   4. Packs a valid Rockchip `LDR ` loader (`dist/rv1103_hello_lafvin_loader.bin`)
@@ -34,7 +34,7 @@ OUT_CODE472  = ROOT / "poc" / "build" / "rv1103_hello_usbplug.bin"
 OUT_LDR      = ROOT / "dist" / "rv1103_hello_lafvin_loader.bin"
 
 STAGING_OFF        = 0x00010000
-RELOC_HDR_BYTES    = 0x40  # 16 ARM instructions = 64 bytes -> payload at 0x00010040
+RELOC_HDR_BYTES    = 0x48  # 18 ARM instructions = 72 bytes -> payload at 0x00010048
 TARGET_RAM_ADDR    = 0x03500000
 USBPLUG_TAIL_OFF   = 0x0294
 USBPLUG_MAIN_THUMB = 0x0300AA45
@@ -121,7 +121,7 @@ def encode_thumb2_blx_to_arm(src_addr: int, dst_arm_addr: int) -> bytes:
 
 def build_relocator_stub(payload_len_aligned: int) -> bytes:
     """
-    Build 64-byte (16-instruction) ARM32 stage-0 relocator placed at 0x00010000.
+    Build 72-byte (18-instruction) ARM32 stage-0 relocator placed at 0x00010000.
     Invoked from usbplug 0x0294 AFTER CPSR mask, QSAK check, MMU/cache disable,
     .data/.bss setup, and stack init.
     """
@@ -140,7 +140,7 @@ def build_relocator_stub(payload_len_aligned: int) -> bytes:
     dst_end   = TARGET_RAM_ADDR + payload_len_aligned
 
     insns: list[int] = []
-    insns += mov32(0, src_start)            # 0, 1: r0 = 0x00010040
+    insns += mov32(0, src_start)            # 0, 1: r0 = 0x00010048
     insns += mov32(1, dst_start)            # 2, 3: r1 = 0x03500000
     insns += mov32(2, dst_end)              # 4, 5: r2 = 0x03500000 + len
     insns.append(0xE4903004)                # 6: ldr r3, [r0], #4
@@ -148,12 +148,18 @@ def build_relocator_stub(payload_len_aligned: int) -> bytes:
     insns.append(0xE1510002)                # 8: cmp r1, r2
     insns.append(0x3AFFFFFB)                # 9: blo loop (unsigned <)
     insns.append(0xE3A04000)                # 10: mov r4, #0
-    insns.append(0xEE074F15)                # 11: mcr p15, 0, r4, c7, c5, 0 (ICIALLU)
-    insns.append(0xF57FF04F)                # 12: dsb sy
-    insns += mov32(12, USBPLUG_MAIN_THUMB)  # 13, 14: r12 = 0x0300aa45
-    insns.append(0xE12FFF1C)                # 15: bx r12 (switches cleanly to Thumb main!)
+    insns.append(0xF57FF04F)                # 11: dsb sy
+    insns.append(0xEE074F15)                # 12: mcr p15, 0, r4, c7, c5, 0 (ICIALLU)
+    insns.append(0xEE074FD5)                # 13: mcr p15, 0, r4, c7, c5, 6 (BPIALL)
+    insns.append(0xF57FF04F)                # 14: dsb sy
+    insns.append(0xF57FF06F)                # 15: isb sy
+    insns += mov32(12, USBPLUG_MAIN_THUMB)  # 16, 17: r12 = 0x0300aa45 -> need 19th word for bx!
+    # Keep exact 18 words by loading 0x0300aa45 from [0x02e0] in 1 instruction (`ldr pc, [r4, #0x2e0]`!):
+    insns = insns[:16]
+    insns.append(0xE594C2E0)                # 16: ldr r12, [r4, #0x2e0] (r4==0 -> [0x000002e0] == 0x0300aa45!)
+    insns.append(0xE12FFF1C)                # 17: bx r12 (interworking branch to Thumb main!)
 
-    stub = struct.pack("<16I", *insns)
+    stub = struct.pack("<18I", *insns)
     assert len(stub) == RELOC_HDR_BYTES
     return stub
 

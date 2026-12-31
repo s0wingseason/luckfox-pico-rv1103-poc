@@ -720,10 +720,10 @@ static void draw_rgb_card(void)
 
 static int16_t map_joy_axis(uint16_t val, uint16_t center, bool invert)
 {
-    /* Clamp calibration center into [128..960] so both [0..48] and [48..96] remain reachable */
+    /* Clamp calibration center into [64..995] so resting ~972..985 stays dead-center & both sides reach 0..96 */
     int32_t c = (int32_t)center;
-    if (c < 128) c = 128;
-    if (c > 960) c = 960;
+    if (c < 64)  c = 64;
+    if (c > 995) c = 995;
 
     int32_t diff = (int32_t)val - c;
     if (diff > -JOY_DEADZ && diff < JOY_DEADZ) {
@@ -886,8 +886,8 @@ void poc_poll_tick(void)
         uint16_t jy = saradc_read_ch(1U, 512U);
         g_joy_raw_x0 = jx;
         g_joy_raw_y0 = jy;
-        g_joy_cx = (jx < 128U) ? 128U : ((jx > 960U) ? 960U : jx);
-        g_joy_cy = (jy < 128U) ? 128U : ((jy > 960U) ? 960U : jy);
+        g_joy_cx = (jx < 64U) ? 64U : ((jx > 995U) ? 995U : jx);
+        g_joy_cy = (jy < 64U) ? 64U : ((jy > 995U) ? 995U : jy);
         bool overvolt_warn = (jx > 850U || jy > 850U);
 
         /* 4. Initialize Sitronix ST7796U 3.5" TFT and paint HELLO WORLD dashboard */
@@ -925,7 +925,7 @@ void poc_poll_tick(void)
         return;
     }
 
-    /* Non-blocking ~30 Hz UI refresh so USB RockUSB stays <1ms responsive */
+    /* Non-blocking ~30 Hz UI refresh so RockUSB stays responsive between frames */
     uint64_t now = monotonic_us64();
     if ((now - g_last_tick_us) < 33000ULL) {
         return;
