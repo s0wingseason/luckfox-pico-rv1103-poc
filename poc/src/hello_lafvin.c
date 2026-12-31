@@ -31,7 +31,7 @@ typedef uint32_t (*usbplug_timer_us_t)(void);
 
 #define PMUIOC_BASE         0xFF388000U
 #define IOC_BASE            0xFF538000U
-#define IOC_GPIO1D_PULL     (IOC_BASE + 0x01D8U) /* RV1106_PULL_GPIO1_OFFSET (0x1C0) + 3*0x8 */
+#define IOC_GPIO1D_PULL     (IOC_BASE + 0x01CCU) /* RV1106_PULL_GPIO1_OFFSET (0x1C0) + 3*0x4 */
 
 #define GPIO0_BASE          0xFF380000U
 #define GPIO1_BASE          0xFF530000U
@@ -147,6 +147,7 @@ static uint16_t g_joy_cy = 512;
 static uint16_t g_prev_adc_x = 0xFFFFU;
 static uint16_t g_prev_adc_y = 0xFFFFU;
 static uint32_t g_last_sec_drawn = 0xFFFFFFFFU;
+static uint32_t g_last_presses_drawn = 0xFFFFFFFFU;
 
 typedef struct {
     uint8_t r, g, b;
@@ -999,13 +1000,14 @@ void poc_poll_tick(void)
     uint32_t total_presses = g_btn1_count + g_btn2_count;
     if (total_presses > 999U) total_presses = 999U;
 
-    if (up_sec != g_last_sec_drawn || g_btn1_streak == 0U || g_btn2_streak == 0U) {
-        if (up_sec != g_last_sec_drawn) {
-            g_last_sec_drawn = up_sec;
-            char num[16];
-            u32_to_dec(up_sec, num, sizeof(num), 4);
-            lcd_draw_str(90, 448, num, COL_GOLD, COL_PANEL, 1);
-        }
+    if (up_sec != g_last_sec_drawn) {
+        g_last_sec_drawn = up_sec;
+        char num[16];
+        u32_to_dec(up_sec, num, sizeof(num), 4);
+        lcd_draw_str(90, 448, num, COL_GOLD, COL_PANEL, 1);
+    }
+    if (total_presses != g_last_presses_drawn) {
+        g_last_presses_drawn = total_presses;
         char pnum[16];
         u32_to_dec(total_presses, pnum, sizeof(pnum), 3);
         lcd_draw_str(218, 448, pnum, COL_ACCENT, COL_PANEL, 1);

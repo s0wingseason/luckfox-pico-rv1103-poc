@@ -20,16 +20,16 @@ Set sdmmc2 Clk: 200, 1
  SDC_BusRequest:  CMD=1  SDC_RESP_TIMEOUT 1736
  mmc2:cmd1,20
 SdmmcInit=2 1
-UsbBoot ...33726
+UsbBoot ...33725
 0xff3e0040: 0x49
-powerOn 39001
+powerOn 38986
 
 ==================================================
 HELLO WORLD FROM LUCKFOX PICO (RV1103) x LAFVIN!
 CPU MIDR   : 0x410fc075 (ARM Cortex-A7)
-DDR2 64MB  : PASS (25 MB/s) LOOPS_10US=1336
+DDR2 64MB  : PASS (19 MB/s) LOOPS_10US=1500
 ST7796U TFT: 320x480 RGB565 INITIALIZED
 PERIPHERALS: WS2812=OK BEEPER=OK LED_D1/D2/ACT=ON
-INPUTS     : BTN_IDLE=(1,1) JOY_ADC=(972,976)
+INPUTS     : BTN_IDLE=(1,1) JOY_ADC=(972,978)
 SAFETY WARN: ADC >1.50V! Add 10k+10k divider on Pins 31/32; avoid 3.3V max!
 ==================================================

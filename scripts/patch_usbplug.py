@@ -140,39 +140,18 @@ def build_relocator_stub(payload_len_aligned: int) -> bytes:
     dst_end   = TARGET_RAM_ADDR + payload_len_aligned
 
     insns: list[int] = []
-    insns += mov32(0, src_start)          # +0x00, +0x04: r0 = 0x00010040
-    insns += mov32(1, dst_start)          # +0x08, +0x0c: r1 = 0x03500000
-    insns += mov32(2, dst_end)            # +0x10, +0x14: r2 = 0x03500000 + len
-    # Copy loop (+0x18):
-    insns.append(0xE4903004)              # +0x18: ldr r3, [r0], #4
-    insns.append(0xE4813004)              # +0x1c: str r3, [r1], #4
-    insns.append(0xE1510002)              # +0x20: cmp r1, r2
-    insns.append(0x3AFFFFFB)              # +0x24: blo 0x00010018 (unsigned <)
-    # Cache/pipeline coherence barriers before jumping to Thumb-2 main():
-    insns.append(0xE3A04000)              # +0x28: mov r4, #0
-    insns.append(0xF57FF04F)              # +0x2c: dsb sy
-    insns.append(0xEE074F15)              # +0x30: mcr p15, 0, r4, c7, c5, 0 (ICIALLU)
-    insns.append(0xEE074FD5)              # +0x34: mcr p15, 0, r4, c7, c5, 6 (BPIALL)
-    insns += mov32(12, USBPLUG_MAIN_THUMB)  # +0x38, +0x3c -> wait: need isb + bx r12!
-    # Replace last two with isb + ldr pc, [0x02e0] or movw/movt + bx:
-    # Let's keep exact 16 words (64 bytes):
-    insns = insns[:14]
-    insns.append(0xF57FF06F)              # +0x38: isb sy
-    # Jump via usbplug's own [0x02e0] = 0x0300aa45 using r12:
-    # Actually movw/movt r12 + bx r12 is 3 words; we can combine ICIALLU+BPIALL cleanly:
-    insns = []
-    insns += mov32(0, src_start)          # 0, 1
-    insns += mov32(1, dst_start)          # 2, 3
-    insns += mov32(2, dst_end)            # 4, 5
-    insns.append(0xE4903004)              # 6: ldr r3, [r0], #4
-    insns.append(0xE4813004)              # 7: str r3, [r1], #4
-    insns.append(0xE1510002)              # 8: cmp r1, r2
-    insns.append(0x3AFFFFFB)              # 9: blo loop
-    insns.append(0xE3A04000)              # 10: mov r4, #0
-    insns.append(0xEE074F15)              # 11: mcr p15, 0, r4, c7, c5, 0 (ICIALLU)
-    insns.append(0xF57FF04F)              # 12: dsb sy
+    insns += mov32(0, src_start)            # 0, 1: r0 = 0x00010040
+    insns += mov32(1, dst_start)            # 2, 3: r1 = 0x03500000
+    insns += mov32(2, dst_end)              # 4, 5: r2 = 0x03500000 + len
+    insns.append(0xE4903004)                # 6: ldr r3, [r0], #4
+    insns.append(0xE4813004)                # 7: str r3, [r1], #4
+    insns.append(0xE1510002)                # 8: cmp r1, r2
+    insns.append(0x3AFFFFFB)                # 9: blo loop (unsigned <)
+    insns.append(0xE3A04000)                # 10: mov r4, #0
+    insns.append(0xEE074F15)                # 11: mcr p15, 0, r4, c7, c5, 0 (ICIALLU)
+    insns.append(0xF57FF04F)                # 12: dsb sy
     insns += mov32(12, USBPLUG_MAIN_THUMB)  # 13, 14: r12 = 0x0300aa45
-    insns.append(0xE12FFF1C)              # 15: bx r12 (switches cleanly to Thumb main!)
+    insns.append(0xE12FFF1C)                # 15: bx r12 (switches cleanly to Thumb main!)
 
     stub = struct.pack("<16I", *insns)
     assert len(stub) == RELOC_HDR_BYTES
