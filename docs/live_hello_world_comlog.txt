@@ -1,0 +1,34 @@
+Boot1 Release Time: Feb  6 2024 17:30:35, version: 1.09 NO FTL
+rom_version: 0x30303256
+Boot from dev = 129
+hamming_distance:1103 1106 2
+chip_id:5256110300,0
+ChipType = 27
+0xff3e0040: 0x49
+sfc nor id: ff ff ff
+sfc_nand id: ff ff ff
+Set sdmmc2 Clk: 200, 1
+Set sdmmc2 Clk: 200, 1
+ SDC_BusRequest:  CMD=1  SDC_RESP_TIMEOUT 1736
+ mmc2:cmd1,20
+emmc reinit
+Set sdmmc2 Clk: 200, 1
+ SDC_BusRequest:  CMD=1  SDC_RESP_TIMEOUT 1736
+ mmc2:cmd1,20
+emmc reinit
+Set sdmmc2 Clk: 200, 1
+ SDC_BusRequest:  CMD=1  SDC_RESP_TIMEOUT 1736
+ mmc2:cmd1,20
+SdmmcInit=2 1
+UsbBoot ...33726
+0xff3e0040: 0x49
+powerOn 38994
+
+==================================================
+HELLO WORLD FROM LUCKFOX PICO (RV1103) x LAFVIN!
+CPU MIDR   : 0x410fc075 (ARM Cortex-A7)
+DDR2 64MB  : PASS (19 MB/s)
+ST7796 TFT : 320x480 RGB565 INITIALIZED
+PERIPHERALS: WS2812=OK BEEPER=OK LED_D1/D2/ACT=ON
+INPUTS     : BTN_IDLE=(1,1) JOY_ADC=(981,981)
+==================================================
