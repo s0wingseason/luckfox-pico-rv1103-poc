@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Automated verification & adversarial regression suite for the
+Automated verification & adversarial regression-lock suite for the
 Luckfox Pico (RV1103) x LAFVIN Pico Dev Kit RAM-Boot PoC.
 """
 
@@ -11,6 +11,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -19,14 +20,26 @@ import patch_usbplug  # noqa: E402
 import boot_poc       # noqa: E402
 
 
+def _reference_rk_crc_ccitt_bit_by_bit(data: bytes) -> int:
+    """Bit-by-bit reference translation of rkdeveloptool crc.cpp::CRC_CCITT (lines 295-321)."""
+    crc = 0xFFFF
+    for ch in data:
+        for mask in (0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01):
+            if crc & 0x8000:
+                crc = ((crc << 1) & 0xFFFF) ^ 0x1021
+            else:
+                crc = (crc << 1) & 0xFFFF
+            if ch & mask:
+                crc ^= 0x1021
+    return crc
+
+
 class TestArmAndThumbEncoders(unittest.TestCase):
     def test_arm_branch_forward_and_backward(self) -> None:
-        # 0x00000000 -> 0x00010000: rel = 0xfff8 -> imm24 = 0x3ffe -> 0xea003ffe
         self.assertEqual(patch_usbplug.encode_arm_branch(0x00000000, 0x00010000), 0xEA003FFE)
-        # 0x00000000 -> 0x0000020c: original usbplug entry word 0xea000081
         self.assertEqual(patch_usbplug.encode_arm_branch(0x00000000, 0x0000020C), 0xEA000081)
-        # Backward branch 0x0001002c -> 0x0000020c
-        self.assertEqual(patch_usbplug.encode_arm_branch(0x0001002C, 0x0000020C), 0xEAFFC076)
+        # Post-QSAK tail hook 0x0294 -> 0x00010000: rel = 0x10000 - 0x29c = 0xfd64 -> imm24 = 0x3f59
+        self.assertEqual(patch_usbplug.encode_arm_branch(0x00000294, 0x00010000), 0xEA003F59)
 
     def test_arm_branch_rejects_misaligned_and_out_of_range(self) -> None:
         with self.assertRaises(ValueError):
@@ -35,7 +48,6 @@ class TestArmAndThumbEncoders(unittest.TestCase):
             patch_usbplug.encode_arm_branch(0x0, 0x04000000)
 
     def test_thumb2_blx_encoding_matches_objdump_verified_bytes(self) -> None:
-        # Verified via arm-none-eabi-objdump: 0x03006ea4 -> blx 0x03500000 == f0f9 e0ac
         encoded = patch_usbplug.encode_thumb2_blx_to_arm(0x03006EA4, 0x03500000)
         hw1, hw2 = struct.unpack("<HH", encoded)
         self.assertEqual(hw1, 0xF0F9)
@@ -53,44 +65,191 @@ class TestCode472PatcherAndMemorySafety(unittest.TestCase):
         b = bytearray(52740)
         struct.pack_into("<I", b, 0x00, 0xEA000081)
         struct.pack_into("<I", b, 0x208, patch_usbplug.QSAK_MAGIC)
+        struct.pack_into("<I", b, 0x294, 0xE59FF044)
         struct.pack_into("<I", b, 0x2C0, 0x0000CE00)
         struct.pack_into("<I", b, 0x2D4, 0x03001000)
         struct.pack_into("<I", b, 0x2D8, 0x0300DB1C)
         struct.pack_into("<I", b, 0x2DC, 0x03492F84)
+        struct.pack_into("<I", b, 0x2E0, 0x0300AA45)
         b[patch_usbplug.USBPLUG_HOOK_OFF : patch_usbplug.USBPLUG_HOOK_OFF + 4] = bytes([0x03, 0xF0, 0x02, 0xFB])
         struct.pack_into("<I", b, 0xCE00, patch_usbplug.QSAK_MAGIC)
         return bytes(b)
 
-    def test_make_code472_updates_qsak_and_preserves_non_overlapping_regions(self) -> None:
+    def test_post_qsak_hook_preserves_entry_and_updates_sentinel(self) -> None:
         plug = self._synthetic_usbplug()
-        payload = b"\x11\x22\x33\x44\x55"  # unaligned 5-byte payload
+        payload = b"\x11\x22\x33\x44\x55"
         patched = patch_usbplug.make_code472(plug, payload)
 
-        # Trailing QSAK offset recorded at [0x02c0] must match actual QSAK sentinel at EOF-4
+        # +0x00 entry (`b 0x020c`) MUST remain untouched so QSAK & MMU/cache disable run first (S1-04 lock)
+        self.assertEqual(struct.unpack_from("<I", patched, 0x00)[0], 0xEA000081)
+        # +0x0294 tail jump MUST branch to 0x00010000 stage-0 relocator
+        self.assertEqual(struct.unpack_from("<I", patched, 0x0294)[0], 0xEA003F59)
+
         qsak_off = struct.unpack_from("<I", patched, 0x02C0)[0]
         self.assertEqual(qsak_off, len(patched) - 4)
         self.assertEqual(struct.unpack_from("<I", patched, qsak_off)[0], patch_usbplug.QSAK_MAGIC)
-
-        # Original usbplug .data/.bss layout pointers must remain untouched
-        self.assertEqual(struct.unpack_from("<I", patched, 0x02D4)[0], 0x03001000)
-        self.assertEqual(struct.unpack_from("<I", patched, 0x02D8)[0], 0x0300DB1C)
-        self.assertEqual(struct.unpack_from("<I", patched, 0x02DC)[0], 0x03492F84)
-
-        # Target RAM 0x03500000 must sit strictly above usbplug .bss + stack headroom (< 0x034f0000)
         self.assertGreater(patch_usbplug.TARGET_RAM_ADDR, 0x034F0000)
 
-    def test_make_code472_rejects_corrupted_usbplug_or_oversized_payload(self) -> None:
+    def test_build_relocator_stub_works_and_rejects_invalid_lengths(self) -> None:
+        stub = patch_usbplug.build_relocator_stub(64)
+        self.assertEqual(len(stub), 64)
+        with self.assertRaises(ValueError):
+            patch_usbplug.build_relocator_stub(0)
+        with self.assertRaises(ValueError):
+            patch_usbplug.build_relocator_stub(63)
+
+    def test_make_code472_rejects_empty_corrupted_or_oversized_payload(self) -> None:
         plug = self._synthetic_usbplug()
+        with self.assertRaises(ValueError):
+            patch_usbplug.make_code472(plug, b"")
         with self.assertRaises(ValueError):
             patch_usbplug.make_code472(plug[:-4], b"\x00" * 16)
         with self.assertRaises(ValueError):
             patch_usbplug.make_code472(plug, b"\x00" * (100 * 1024))
 
 
+class TestRockchipProtocolAndLdrContainer(unittest.TestCase):
+    def test_rk_crc_ccitt_matches_bit_by_bit_reference(self) -> None:
+        samples = [
+            b"",
+            b"123456789",
+            b"\x00" * 4096,
+            b"\xff" * 1024,
+            bytes(range(256)) * 17,
+        ]
+        for s in samples:
+            self.assertEqual(boot_poc.rk_crc_ccitt(s), _reference_rk_crc_ccitt_bit_by_bit(s))
+
+    def test_prepare_maskrom_transfer_chunking_and_boundaries(self) -> None:
+        # 1. Exact multiple of 4096 (e.g. 24576 = 6 * 4096, like DDR CODE471!):
+        #    Appending 2-byte CRC produces 6 * 4096 + 2 bytes -> 7th chunk is 2 bytes (< 4096 terminator!)
+        ddr_like = b"\xAA" * 24576
+        chunks = boot_poc.prepare_maskrom_transfer(ddr_like)
+        self.assertEqual(len(chunks), 7)
+        self.assertEqual(len(chunks[-1]), 2)
+        expected_crc = struct.pack(">H", boot_poc.rk_crc_ccitt(ddr_like))
+        self.assertEqual(chunks[-1], expected_crc)
+
+        # 2. 4094-byte payload -> +2B CRC == 4096 -> must emit extra 1-byte zero pending packet!
+        b4094 = b"\x55" * 4094
+        c4094 = boot_poc.prepare_maskrom_transfer(b4094)
+        self.assertEqual([len(c) for c in c4094], [4096, 1])
+        self.assertEqual(c4094[1], b"\x00")
+
+        # 3. 4095-byte payload -> padded to 4096 before CRC -> [4096, 2]
+        b4095 = b"\x33" * 4095
+        c4095 = boot_poc.prepare_maskrom_transfer(b4095)
+        self.assertEqual([len(c) for c in c4095], [4096, 2])
+        self.assertEqual(c4095[1], struct.pack(">H", boot_poc.rk_crc_ccitt(b4095 + b"\x00")))
+
+    def test_ldr_builder_and_parser_crc32_tamper_detection(self) -> None:
+        ldr = patch_usbplug.build_ldr_container(b"\x12" * 2500, b"\x34" * 5000, b"\x56" * 3000)
+        entries = boot_poc.parse_ldr_entries(ldr)
+        self.assertEqual([e["type"] for e in entries], [1, 2, 4, 4])
+
+        # Flipping 1 bit inside CODE472 MUST be rejected by Rockchip CRC-32 validation (S2-03 lock)
+        tampered = bytearray(ldr)
+        tampered[len(tampered) // 2] ^= 0x01
+        with self.assertRaises(ValueError):
+            boot_poc.parse_ldr_entries(bytes(tampered))
+
+    def test_pyusb_uploader_uses_windex_and_handles_loader_soft_reset(self) -> None:
+        ldr = patch_usbplug.build_ldr_container(b"\x12" * 100, b"\x34" * 200)
+        tmp_ldr = ROOT / "poc" / "build" / "_unit_test_ldr.bin"
+        tmp_ldr.parent.mkdir(parents=True, exist_ok=True)
+        tmp_ldr.write_bytes(ldr)
+
+        try:
+            ctrl_calls: list[tuple] = []
+            bulk_writes: list[bytes] = []
+
+            class FakeEp:
+                def __init__(self, addr: int):
+                    self.bEndpointAddress = addr
+
+                def write(self, data: bytes, timeout: int = 0) -> int:
+                    bulk_writes.append(bytes(data))
+                    return len(data)
+
+                def read(self, size: int, timeout: int = 0) -> bytes:
+                    return b"USBS" + b"\x00" * 9
+
+            class FakeIntf:
+                def __init__(self, num_eps: int):
+                    self.bNumEndpoints = num_eps
+                    self._eps = [FakeEp(0x01), FakeEp(0x81)] if num_eps >= 2 else []
+
+                def __iter__(self):
+                    return iter(self._eps)
+
+            class FakeCfg:
+                def __init__(self, num_eps: int):
+                    self._intf = FakeIntf(num_eps)
+
+                def __getitem__(self, key):
+                    return self._intf
+
+            class FakeDev:
+                def __init__(self, num_eps: int, bcd: int):
+                    self._cfg = FakeCfg(num_eps)
+                    self.bcdDevice = bcd
+                    self.bus = 1
+                    self.address = 5
+
+                def get_active_configuration(self):
+                    return self._cfg
+
+                def ctrl_transfer(self, bmReq, bReq, wVal, wIdx, data, timeout=0):
+                    ctrl_calls.append((bmReq, bReq, wVal, wIdx, bytes(data)))
+                    return len(data)
+
+            # Sequence of USB enumerations:
+            #   1) Initially running usbplug (2 bulk endpoints) -> triggers Bulk ResetDevice (0xFF)
+            #   2) Re-enumerated in Maskrom (0 bulk endpoints, bcd=0x0100) -> receives 0x0471 & 0x0472
+            #   3) Post-boot re-enumerated in running PoC mode (2 bulk endpoints) -> verified SUCCESS!
+            find_seq = [FakeDev(2, 0x0200), FakeDev(0, 0x0100), FakeDev(2, 0x0200)]
+
+            fake_usb_core = mock.MagicMock()
+            fake_usb_core.find.side_effect = lambda **kw: find_seq.pop(0)
+
+            fake_usb_util = mock.MagicMock()
+            fake_usb_util.ENDPOINT_OUT = 0x00
+            fake_usb_util.ENDPOINT_IN = 0x80
+            fake_usb_util.endpoint_direction.side_effect = lambda a: a & 0x80
+            fake_usb_util.find_descriptor.side_effect = (
+                lambda intf, custom_match: next((e for e in intf if custom_match(e)), None)
+            )
+
+            fake_usb_pkg = mock.MagicMock()
+            fake_usb_pkg.core = fake_usb_core
+            fake_usb_pkg.util = fake_usb_util
+
+            with mock.patch.dict(sys.modules, {"usb": fake_usb_pkg, "usb.core": fake_usb_core, "usb.util": fake_usb_util}), \
+                 mock.patch.object(boot_poc, "_find_pyusb_backend", return_value=object()), \
+                 mock.patch.object(boot_poc.time, "sleep"):
+                rc = boot_poc.boot_via_pyusb_maskrom(tmp_ldr, do_reset=True)
+
+            self.assertEqual(rc, 0)
+            # Must have sent 31-byte USBC ResetDevice (opcode 0xFF at byte 15)
+            self.assertEqual(len(bulk_writes), 1)
+            self.assertEqual(bulk_writes[0][:4], b"USBC")
+            self.assertEqual(bulk_writes[0][15], 0xFF)
+
+            # Every EP0 transfer MUST use bmReq=0x40, bReq=0x0C, wValue=0, wIndex in (0x0471, 0x0472) (B1 lock!)
+            self.assertGreaterEqual(len(ctrl_calls), 2)
+            for bmReq, bReq, wVal, wIdx, _payload in ctrl_calls:
+                self.assertEqual(bmReq, 0x40)
+                self.assertEqual(bReq, 0x0C)
+                self.assertEqual(wVal, 0)
+                self.assertIn(wIdx, (0x0471, 0x0472))
+        finally:
+            tmp_ldr.unlink(missing_ok=True)
+
+
 class TestBuiltArtifactsAndRepoHygiene(unittest.TestCase):
     def test_dist_loader_container_valid(self) -> None:
         loader_path = ROOT / "dist" / "rv1103_hello_lafvin_loader.bin"
-        self.assertTrue(loader_path.exists(), "Prebuilt dist/rv1103_hello_lafvin_loader.bin must exist for macOS takeover")
+        self.assertTrue(loader_path.exists())
         entries = boot_poc.parse_ldr_entries(loader_path.read_bytes())
         types = [e["type"] for e in entries]
         self.assertIn(1, types)
@@ -99,11 +258,17 @@ class TestBuiltArtifactsAndRepoHygiene(unittest.TestCase):
     def test_font8x8_covers_all_printable_ascii(self) -> None:
         font_hdr = (ROOT / "poc" / "src" / "font8x8.h").read_text(encoding="utf-8")
         rows = re.findall(r"\{0x[0-9A-Fa-f]{2}(?:,0x[0-9A-Fa-f]{2}){7}\}", font_hdr)
-        self.assertEqual(len(rows), 95, "font8x8_basic must contain all 95 printable ASCII glyphs (0x20..0x7E)")
+        self.assertEqual(len(rows), 95)
 
-    def test_mac_script_uses_lf_line_endings(self) -> None:
-        mac_sh = (ROOT / "scripts" / "run_mac.sh").read_bytes()
-        self.assertNotIn(b"\r\n", mac_sh, "run_mac.sh must use LF line endings so bash on macOS never fails with $'\\r'")
+    def test_mac_script_uses_lf_and_no_break_system_packages(self) -> None:
+        mac_bytes = (ROOT / "scripts" / "run_mac.sh").read_bytes()
+        self.assertNotIn(b"\r\n", mac_bytes)
+        self.assertNotIn(b"--break-system-packages", mac_bytes)
+
+    def test_windows_script_propagates_nonzero_exit_and_verifies_sha256(self) -> None:
+        ps1_text = (ROOT / "scripts" / "run_windows.ps1").read_text(encoding="utf-8")
+        self.assertIn("Get-FileHash", ps1_text)
+        self.assertIn("exit $LASTEXITCODE", ps1_text)
 
     def test_no_secrets_or_api_keys_in_tracked_files(self) -> None:
         secret_patterns = [

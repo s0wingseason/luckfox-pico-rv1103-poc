@@ -1,13 +1,15 @@
-# Avoid committing large binary blobs or OS junk
+# Build outputs, downloaded binaries, local virtualenvs, and OS metadata
+poc/build/
+tools/rkbin/
 tools/*.exe
-tools/rkbin/bin/
-tools/rkbin/tools/
-tools/rkbin/*.bin
-tools/rkbin/*.img
-tools/flash_head.bin
+tools/*.bin
+tools/*.img
+tools/*.txt
+*.elf
 *.zip
 *.7z
 *.img
+.venv/
 .DS_Store
 Thumbs.db
 __pycache__/
