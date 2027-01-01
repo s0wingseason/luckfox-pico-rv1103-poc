@@ -21,7 +21,7 @@ PYTHON_BIN="python3"
 if ! command -v rkdeveloptool >/dev/null 2>&1; then
   # Ensure libusb-1.0 shared library exists on macOS
   if [[ "$(uname -s)" == "Darwin" ]]; then
-    if [[ ! -f "/opt/homebrew/lib/libusb-1.0.dylib" && ! -f "/usr/local/lib/libusb-1.0.dylib" ]]; then
+    if [[ ! -f "/opt/homebrew/lib/libusb-1.0.dylib" && ! -f "/usr/local/lib/libusb-1.0.dylib" && ! -f "${HOME}/lib/libusb-1.0.dylib" ]]; then
       if command -v brew >/dev/null 2>&1; then
         echo "[Setup] Installing libusb via Homebrew..."
         brew install libusb

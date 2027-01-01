@@ -244,6 +244,7 @@ def _find_pyusb_backend():
         return backend
 
     search_paths = [
+        str(Path.home() / "lib" / "libusb-1.0.dylib"),
         "/opt/homebrew/lib/libusb-1.0.dylib",
         "/usr/local/lib/libusb-1.0.dylib",
         "/opt/local/lib/libusb-1.0.dylib",
@@ -270,22 +271,24 @@ def _find_rockchip_usb_device(usb_core, backend):
 
 def _is_rockusb_loader_mode(dev) -> bool:
     """
-    Return True if device is running usbplug (RockUSB Bulk interface) rather than BootROM Maskrom (EP0 only).
-    Inspects static configuration descriptor `dev[0]` first so it works reliably even when macOS/Linux leaves
-    a vendor-class (0xFF) device unconfigured (`bConfigurationValue == 0`) and `bcdDevice == 0x0100`.
+    Return True if device is running usbplug (RockUSB Bulk interface) rather than BootROM Maskrom.
+    On live RV1103 silicon on macOS/Linux, BOTH BootROM Maskrom (2207:110c) and running
+    rv1106_usbplug_v1.09 (2207:110c) report bcdUSB=0x0200, bcdDevice=0x0100, and bNumEndpoints=2.
+    BootROM Maskrom leaves string descriptor indices at 0 (iManufacturer=0, iProduct=0, iSerialNumber=0),
+    whereas running usbplug populates iManufacturer=1 ("RockChip"), iProduct=2 ("USB-MSC"),
+    iSerialNumber=3 ("rockchip"), or enumerates with PID 0x320C / odd bcdUSB or bcdDevice.
     """
     if getattr(dev, "idProduct", 0) == 0x320C:
         return True
-    try:
-        intf = dev[0][(0, 0)]
-        return intf.bNumEndpoints >= 2
-    except Exception:
-        pass
-    try:
-        cfg = dev.get_active_configuration()
-        return cfg[(0, 0)].bNumEndpoints >= 2
-    except Exception:
-        return False
+    if (getattr(dev, "bcdDevice", 0) & 0x0001) == 1 or (getattr(dev, "bcdUSB", 0) & 0x0001) == 1:
+        return True
+    if (
+        getattr(dev, "iSerialNumber", 0) != 0
+        or getattr(dev, "iProduct", 0) != 0
+        or getattr(dev, "iManufacturer", 0) != 0
+    ):
+        return True
+    return False
 
 
 def _send_pyusb_rockusb_reset(dev, subcode: int = 0) -> None:
@@ -477,8 +480,8 @@ def boot_via_pyusb_maskrom(loader: Path, do_reset: bool = False) -> int:
 
     usb.util.dispose_resources(dev)
 
-    # Confirm post-boot re-enumeration into running usbplug/PoC (`bNumEndpoints >= 2`, PID 0x110C or 0x320C)
-    deadline = time.monotonic() + 5.0
+    # Confirm post-boot re-enumeration into running usbplug/PoC (iSerialNumber != 0 or PID 0x320C)
+    deadline = time.monotonic() + 8.0
     booted = False
     while time.monotonic() < deadline:
         time.sleep(0.4)

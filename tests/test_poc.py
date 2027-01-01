@@ -191,11 +191,25 @@ class TestRockchipProtocolAndLdrContainer(unittest.TestCase):
                     return self._intf
 
             class FakeDev:
-                def __init__(self, pid: int, num_eps: int, bcd: int, configured: bool = True):
+                def __init__(
+                    self,
+                    pid: int,
+                    num_eps: int,
+                    bcd: int,
+                    configured: bool = True,
+                    iserial: int = 0,
+                    iproduct: int = 0,
+                    imanufacturer: int = 0,
+                    bcd_usb: int = 0x0200,
+                ):
                     self.idVendor = 0x2207
                     self.idProduct = pid
                     self._cfg = FakeCfg(num_eps)
                     self.bcdDevice = bcd
+                    self.bcdUSB = bcd_usb
+                    self.iSerialNumber = iserial
+                    self.iProduct = iproduct
+                    self.iManufacturer = imanufacturer
                     self._configured = configured
                     self.bus = 1
                     self.address = 5
@@ -217,14 +231,24 @@ class TestRockchipProtocolAndLdrContainer(unittest.TestCase):
                     ctrl_calls.append((bmReq, bReq, wVal, wIdx, bytes(data)))
                     return len(data)
 
-            # Sequence of realistic macOS USB enumerations (R2-S1-01 & R2-S2-01 regression lock):
-            #   1) Initially running usbplug as unconfigured vendor-class 0x2207:0x320C, bcdDevice=0x0100!
-            #   2) Re-enumerated in Maskrom as 0x2207:0x110C (0 bulk endpoints, bcd=0x0100)
-            #   3) Post-boot re-enumerated as unconfigured 0x2207:0x320C (2 bulk endpoints, bcd=0x0100)
+            # Live Apple Silicon macOS regression lock:
+            # BOTH RV1103 BootROM Maskrom (0x110C) and rv1106_usbplug_v1.09 (0x110C) expose 2 bulk endpoints
+            # and bcdUSB=0x0200, bcdDevice=0x0100; Maskrom has string indices 0 while Loader has iSerialNumber=3.
+            self.assertFalse(
+                boot_poc._is_rockusb_loader_mode(FakeDev(0x110C, 2, 0x0100, iserial=0, iproduct=0, imanufacturer=0))
+            )
+            self.assertTrue(
+                boot_poc._is_rockusb_loader_mode(FakeDev(0x110C, 2, 0x0100, iserial=3, iproduct=2, imanufacturer=1))
+            )
+
+            # Sequence of realistic macOS USB enumerations:
+            #   1) Initially running usbplug as 0x2207:0x110C (2 bulk endpoints, bcd=0x0100, iSerialNumber=3)
+            #   2) Re-enumerated in Maskrom as 0x2207:0x110C (2 bulk endpoints, bcd=0x0100, iSerialNumber=0)
+            #   3) Post-boot re-enumerated as 0x2207:0x110C (2 bulk endpoints, bcd=0x0100, iSerialNumber=3)
             find_seq = [
-                FakeDev(0x320C, 2, 0x0100, configured=False),
-                FakeDev(0x110C, 0, 0x0100, configured=False),
-                FakeDev(0x320C, 2, 0x0100, configured=False),
+                FakeDev(0x110C, 2, 0x0100, configured=False, iserial=3, iproduct=2, imanufacturer=1),
+                FakeDev(0x110C, 2, 0x0100, configured=False, iserial=0, iproduct=0, imanufacturer=0),
+                FakeDev(0x110C, 2, 0x0100, configured=False, iserial=3, iproduct=2, imanufacturer=1),
             ]
 
             def fake_find(**kw):
