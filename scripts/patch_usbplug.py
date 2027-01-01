@@ -33,14 +33,17 @@ PAYLOAD_BIN  = ROOT / "poc" / "build" / "hello_lafvin.bin"
 OUT_CODE472  = ROOT / "poc" / "build" / "rv1103_hello_usbplug.bin"
 OUT_LDR      = ROOT / "dist" / "rv1103_hello_lafvin_loader.bin"
 
-STAGING_OFF        = 0x00010000
-RELOC_HDR_BYTES    = 0x48  # 18 ARM instructions = 72 bytes -> payload at 0x00010048
-TARGET_RAM_ADDR    = 0x03500000
-USBPLUG_TAIL_OFF   = 0x0294
-USBPLUG_MAIN_THUMB = 0x0300AA45
-USBPLUG_HOOK_RAM   = 0x03006EA4
-USBPLUG_HOOK_OFF   = 0x02E4 + (USBPLUG_HOOK_RAM - 0x03001000)  # 0x6188
-QSAK_MAGIC         = 0x4B415351
+STAGING_OFF          = 0x00010000
+RELOC_HDR_BYTES      = 0x48  # 18 ARM instructions = 72 bytes -> payload at 0x00010048
+TARGET_RAM_ADDR      = 0x03500000
+TARGET_USB_HOOK_ADDR = 0x03500004
+USBPLUG_TAIL_OFF     = 0x0294
+USBPLUG_MAIN_THUMB   = 0x0300AA45
+USBPLUG_HOOK_RAM     = 0x03006EA4
+USBPLUG_HOOK_OFF     = 0x02E4 + (USBPLUG_HOOK_RAM - 0x03001000)      # 0x6188
+USBPLUG_CBW_HOOK_RAM = 0x03006618
+USBPLUG_CBW_HOOK_OFF = 0x02E4 + (USBPLUG_CBW_HOOK_RAM - 0x03001000)  # 0x58FC
+QSAK_MAGIC           = 0x4B415351
 
 # Rockchip custom CRC-32 lookup table (poly 0x04C10DB7, init 0, from rkdeveloptool crc.cpp)
 RK_CRC32_TABLE: tuple[int, ...] = (
@@ -190,6 +193,10 @@ def make_code472(usbplug_bytes: bytes, payload_bytes: bytes) -> bytes:
     if orig_hook != bytes([0x03, 0xF0, 0x02, 0xFB]):
         raise ValueError(f"Unexpected bytes at hook 0x{USBPLUG_HOOK_OFF:x}: {orig_hook.hex()}")
 
+    orig_cbw_hook = usbplug_bytes[USBPLUG_CBW_HOOK_OFF : USBPLUG_CBW_HOOK_OFF + 4]
+    if orig_cbw_hook != bytes([0x00, 0x21, 0x01, 0x20]):
+        raise ValueError(f"Unexpected bytes at CBW hook 0x{USBPLUG_CBW_HOOK_OFF:x}: {orig_cbw_hook.hex()}")
+
     if len(payload_bytes) % 4 != 0:
         payload_bytes += b"\x00" * (4 - (len(payload_bytes) % 4))
 
@@ -202,10 +209,15 @@ def make_code472(usbplug_bytes: bytes, payload_bytes: bytes) -> bytes:
     # 1. Leave +0x00 (`b 0x020c`) untouched! Patch post-QSAK tail jump at 0x0294 -> 0x00010000
     struct.pack_into("<I", buf, USBPLUG_TAIL_OFF, encode_arm_branch(USBPLUG_TAIL_OFF, STAGING_OFF))
 
-    # 2. Patch usbplug idle poll 0x03006ea4 -> Thumb-2 BLX 0x03500000
+    # 2. Patch usbplug idle poll 0x03006ea4 -> Thumb-2 BLX 0x03500000 (_poc_start)
     buf[USBPLUG_HOOK_OFF : USBPLUG_HOOK_OFF + 4] = encode_thumb2_blx_to_arm(USBPLUG_HOOK_RAM, TARGET_RAM_ADDR)
 
-    # 3. Pad to STAGING_OFF (0x10000), append relocator + payload + trailing QSAK sentinel
+    # 3. Patch usbplug unknown-CBW fallback 0x03006618 -> Thumb-2 BLX 0x03500004 (_poc_usb_hook)
+    buf[USBPLUG_CBW_HOOK_OFF : USBPLUG_CBW_HOOK_OFF + 4] = encode_thumb2_blx_to_arm(
+        USBPLUG_CBW_HOOK_RAM, TARGET_USB_HOOK_ADDR
+    )
+
+    # 4. Pad to STAGING_OFF (0x10000), append relocator + payload + trailing QSAK sentinel
     buf.extend(b"\x00" * (STAGING_OFF - len(buf)))
     buf.extend(stub_bytes)
     buf.extend(payload_bytes)
@@ -295,25 +307,49 @@ def build_ldr_container(ddr_bytes: bytes, code472_bytes: bytes, spl_bytes: bytes
     return body + struct.pack("<I", crc)
 
 
+def recover_blobs_from_existing_ldr(ldr_path: Path) -> tuple[bytes, bytes, bytes | None]:
+    """Self-contained recovery of clean DDR, pristine usbplug v1.09, and SPL from dist/*.bin when rkbin is absent."""
+    import boot_poc
+
+    entries = boot_poc.parse_ldr_entries(ldr_path.read_bytes())
+    ddr = next(e["blob"] for e in entries if e["type"] == 1 and e["name"] != "UsbHead")
+    patched_c472 = next(e["blob"] for e in entries if e["type"] == 2)
+    spl_list = [e["blob"] for e in entries if e["type"] == 4 and e["name"] == "FlashBoot"]
+    spl = spl_list[0] if spl_list else None
+
+    plug = bytearray(patched_c472[:52740])
+    struct.pack_into("<I", plug, USBPLUG_TAIL_OFF, 0xE59FF044)
+    struct.pack_into("<I", plug, 0x02C0, 0x0000CE00)
+    plug[USBPLUG_HOOK_OFF : USBPLUG_HOOK_OFF + 4] = bytes([0x03, 0xF0, 0x02, 0xFB])
+    plug[USBPLUG_CBW_HOOK_OFF : USBPLUG_CBW_HOOK_OFF + 4] = bytes([0x00, 0x21, 0x01, 0x20])
+    struct.pack_into("<I", plug, 0xCE00, QSAK_MAGIC)
+    return ddr, bytes(plug), spl
+
+
 def main() -> int:
-    if not USBPLUG_ORIG.exists():
-        print(f"ERROR: Missing {USBPLUG_ORIG}", file=sys.stderr)
-        return 1
     if not PAYLOAD_BIN.exists():
         print(f"ERROR: Missing {PAYLOAD_BIN}", file=sys.stderr)
         return 1
 
-    code472 = make_code472(USBPLUG_ORIG.read_bytes(), PAYLOAD_BIN.read_bytes())
+    if USBPLUG_ORIG.exists() and DDR_BIN.exists():
+        ddr_bytes = DDR_BIN.read_bytes()
+        usbplug_bytes = USBPLUG_ORIG.read_bytes()
+        spl_bytes = SPL_BIN.read_bytes() if SPL_BIN.exists() else None
+    elif OUT_LDR.exists():
+        ddr_bytes, usbplug_bytes, spl_bytes = recover_blobs_from_existing_ldr(OUT_LDR)
+    else:
+        print(f"ERROR: Missing {USBPLUG_ORIG} and no existing {OUT_LDR} to recover blobs from", file=sys.stderr)
+        return 1
+
+    code472 = make_code472(usbplug_bytes, PAYLOAD_BIN.read_bytes())
     OUT_CODE472.parent.mkdir(parents=True, exist_ok=True)
     OUT_CODE472.write_bytes(code472)
     print(f"Built patched CODE472: {OUT_CODE472} ({len(code472)} bytes)")
 
-    if DDR_BIN.exists():
-        spl = SPL_BIN.read_bytes() if SPL_BIN.exists() else None
-        ldr = build_ldr_container(DDR_BIN.read_bytes(), code472, spl)
-        OUT_LDR.parent.mkdir(parents=True, exist_ok=True)
-        OUT_LDR.write_bytes(ldr)
-        print(f"Built Rockchip LDR container: {OUT_LDR} ({len(ldr)} bytes, CRC32=0x{struct.unpack_from('<I', ldr, len(ldr)-4)[0]:08x})")
+    ldr = build_ldr_container(ddr_bytes, code472, spl_bytes)
+    OUT_LDR.parent.mkdir(parents=True, exist_ok=True)
+    OUT_LDR.write_bytes(ldr)
+    print(f"Built Rockchip LDR container: {OUT_LDR} ({len(ldr)} bytes, CRC32=0x{struct.unpack_from('<I', ldr, len(ldr)-4)[0]:08x})")
     return 0
 
 

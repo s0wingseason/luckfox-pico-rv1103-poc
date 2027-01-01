@@ -72,6 +72,7 @@ class TestCode472PatcherAndMemorySafety(unittest.TestCase):
         struct.pack_into("<I", b, 0x2DC, 0x03492F84)
         struct.pack_into("<I", b, 0x2E0, 0x0300AA45)
         b[patch_usbplug.USBPLUG_HOOK_OFF : patch_usbplug.USBPLUG_HOOK_OFF + 4] = bytes([0x03, 0xF0, 0x02, 0xFB])
+        b[patch_usbplug.USBPLUG_CBW_HOOK_OFF : patch_usbplug.USBPLUG_CBW_HOOK_OFF + 4] = bytes([0x00, 0x21, 0x01, 0x20])
         struct.pack_into("<I", b, 0xCE00, patch_usbplug.QSAK_MAGIC)
         return bytes(b)
 
@@ -337,6 +338,102 @@ class TestBuiltArtifactsAndRepoHygiene(unittest.TestCase):
             text = path.read_text(encoding="utf-8", errors="ignore")
             for pat in secret_patterns:
                 self.assertIsNone(pat.search(text), f"Forbidden secret pattern detected in {path}")
+
+
+class TestLiveScreenshotHttpAndMultiTransportOta(unittest.TestCase):
+    def test_rgb565_to_png_and_http_screenshot_plus_wifi_ota_server(self) -> None:
+        import shutil
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        import screen_stream
+        import ota_push
+
+        tmp_dir = ROOT / "poc" / "build" / "_unit_test_screen"
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        store = screen_stream.LiveScreenStore(tmp_dir)
+
+        ota_received: list[tuple[bytes, str]] = []
+
+        def fake_ota_cb(fw: bytes, trans: str) -> dict:
+            crc = ota_push.validate_raw_firmware(fw)
+            ota_received.append((fw, trans))
+            return {"ok": True, "transport": trans, "crc32": f"0x{crc:08x}", "ota_generation": 1}
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), screen_stream.make_http_handler(store, ota_callback=fake_ota_cb))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1. Build synthetic 512B RVFB header + 320x480 RGB565 frame, parse, encode PNG, POST over HTTP
+            hdr = struct.pack(
+                "<4sHHHHIIIHHHHIII8BII",
+                b"RVFB", 1, 512, 320, 480, 320 * 480 * 2,
+                42, 12345, 510, 515, 512, 512,
+                3, 2, 19,
+                1, 0, 1, 1, 2, 1, 0, 2,
+                7, 1,
+            ).ljust(512, b"\x00")
+            meta = screen_stream.parse_fb_header(hdr)
+            self.assertEqual(meta["ota_transport"], "WIFI")
+            self.assertEqual(meta["ota_generation"], 1)
+            self.assertEqual(meta["total_presses"], 5)
+
+            rgb565 = struct.pack("<H", 0x07E0) * (320 * 480)
+            png = screen_stream.rgb565_to_png_bytes(rgb565, 320, 480)
+            self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+
+            resp = screen_stream.post_screenshot_http(f"http://127.0.0.1:{port}/api/screenshot", png, meta)
+            self.assertTrue(resp["ok"])
+            self.assertEqual(resp["http_posts_received"], 1)
+            self.assertTrue((tmp_dir / "latest.png").is_file())
+
+            fetched_png = urllib.request.urlopen(f"http://127.0.0.1:{port}/latest.png", timeout=3).read()
+            self.assertEqual(fetched_png, png)
+
+            # 2. Test Wi-Fi HTTP OTA firmware push (`POST /api/ota`)
+            fake_fw = struct.pack("<I", 0xEA000005) + bytes(range(252))
+            ota_resp = ota_push.push_ota_via_wifi_http(fake_fw, f"http://127.0.0.1:{port}/api/ota")
+            self.assertTrue(ota_resp["ok"])
+            self.assertEqual(len(ota_received), 1)
+            self.assertEqual(ota_received[0], (fake_fw, "wifi"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_ota_chunk_cbw_survives_usbplug_inplace_byteswap_and_rvot_uart_frame(self) -> None:
+        import ota_push
+
+        sample14 = bytes(range(0xA0, 0xAE))  # 14 distinct bytes
+        cbw_cb = ota_push.pack_ota_chunk_cbw_cb(sample14)
+        cbw = bytearray(struct.pack("<IIIBBB16s", 0x43425355, 1, 512, 0x80, 0, 16, cbw_cb))
+
+        # Simulate usbplug 0x0300689e..0x030068b6 in-place byte-swap of CBW[17..20] and CBW[22..23]
+        cbw[17:21] = cbw[17:21][::-1]
+        cbw[22:24] = cbw[22:24][::-1]
+
+        # Simulate C `handle_ota_cbw` un-swap logic
+        recovered = bytes([
+            cbw[20], cbw[19], cbw[18], cbw[17],
+            cbw[21],
+            cbw[23], cbw[22],
+            *cbw[24:31],
+        ])
+        self.assertEqual(recovered, sample14)
+
+        # Verify Bluetooth/Wi-Fi Hardware UART2 RVOT frame structure & rejection of non-ARM binaries
+        valid_fw = struct.pack("<I", 0xEA000002) + b"\x99" * 60
+        rvot = ota_push.build_rvot_uart_frame(valid_fw, transport_id=ota_push.OTA_TRANS_BLUETOOTH)
+        self.assertEqual(rvot[:4], b"RVOT")
+        magic, plen, pcrc, ptrans = struct.unpack_from("<4sIIB", rvot, 0)
+        self.assertEqual(plen, len(valid_fw))
+        self.assertEqual(pcrc, boot_poc.rk_crc32(valid_fw))
+        self.assertEqual(ptrans, ota_push.OTA_TRANS_BLUETOOTH)
+        self.assertEqual(rvot[16:], valid_fw)
+
+        with self.assertRaises(ValueError):
+            ota_push.validate_raw_firmware(b"\x00\x00\x00\x00" * 16)
 
 
 if __name__ == "__main__":

@@ -18,11 +18,58 @@
 #include "font8x8.h"
 
 /* ---- usbplug ROM/RAM exports (rv1106_usbplug_v1.09.bin relocated at 0x03001000) ---- */
-typedef int (*usbplug_printf_t)(const char *fmt, ...);
+typedef int  (*usbplug_printf_t)(const char *fmt, ...);
 typedef uint32_t (*usbplug_timer_us_t)(void);
+typedef void (*usbplug_prepare_csw_t)(uint32_t status, uint32_t transferred_bytes);
+typedef int  (*usbplug_bulk_send_t)(uint32_t byte_len, const void *buf);
 
 #define USBPLUG_PRINTF      ((usbplug_printf_t)0x03004927U)
 #define USBPLUG_GET_US      ((usbplug_timer_us_t)0x03002235U)
+#define USBPLUG_PREPARE_CSW ((usbplug_prepare_csw_t)0x03006159U)
+#define USBPLUG_BULK_SEND   ((usbplug_bulk_send_t)0x030055DDU)
+#define USBPLUG_STATE_ADDR  0x0300D980U
+#define USBPLUG_XFER_COUNT  0x0300D984U
+#define USBPLUG_CBW_ADDR    0x03159CC0U
+#define CMD_READ_FRAMEBUF   0xEEU
+#define CMD_OTA_PACKET      0xEFU
+
+/* Live DDR2 RGB565 shadow framebuffer + atomic tear-free USB export snapshot */
+#define FB_LIVE_BASE        0x03580000U
+#define FB_SNAP_BASE        0x03600000U
+#define FB_HEADER_BYTES     512U
+#define FB_PIXEL_BYTES      (320U * 480U * 2U)
+#define FB_EXPORT_BYTES     (FB_HEADER_BYTES + FB_PIXEL_BYTES)
+#define FB_MAX_CHUNK_BYTES  32768U
+#define FB_MAGIC_RVFB       0x42465652U /* "RVFB" little-endian */
+
+/* Hard Firmware OTA Staging, Trampoline & Persistent Handoff Map (USB + Wi-Fi + Bluetooth) */
+#define OTA_STAGE_BASE      0x03700000U
+#define OTA_MAX_BYTES       (96U * 1024U)
+#define OTA_STATUS_BASE     0x03770000U
+#define OTA_STATUS_BYTES    512U
+#define OTA_TRAMP_BASE      0x03780000U
+#define OTA_TRAMP_END_SLOT  0x03780100U
+#define OTA_HANDOFF_BASE    0x037FF000U
+#define OTA_MAGIC_RVOT      0x544F5652U /* "RVOT" little-endian */
+#define OTA_MAGIC_RVOS      0x534F5652U /* "RVOS" little-endian */
+#define OTA_MAGIC_OTAH      0x4841544FU /* "OTAH" little-endian */
+
+#define OTA_TRANS_RAMBOOT   0U
+#define OTA_TRANS_USB       1U
+#define OTA_TRANS_WIFI      2U
+#define OTA_TRANS_BLUETOOTH 3U
+
+/* RV1103 Hardware DesignWare APB UART2 (Pins 1 & 2 = GP0/GP1 = GPIO1_B2/B3 for BT/Wi-Fi UART radios) */
+#define UART2_BASE          0xFF4C0000U
+#define UART_RBR_THR        0x000U
+#define UART_USR            0x07CU
+#define UART_USR_TFNF       (1U << 1)
+#define UART_USR_RFNE       (1U << 3)
+#define IOC_GPIO1B_IOMUX_L  (IOC_BASE + 0x0008U)
+#define IOC_GPIO1B_PULL     (IOC_BASE + 0x01C4U)
+
+extern const uint32_t _poc_ota_tramp_start[];
+extern const uint32_t _poc_ota_tramp_end[];
 /* usbplug 0x03002234 computes ((ticks_24mhz * 5) & 0xFFFFFFFF) / 120 -> wraps at 35,791,394 -> 0 */
 #define USBPLUG_US_MODULO   35791395U
 
@@ -146,8 +193,72 @@ static uint16_t g_joy_cx = 512;
 static uint16_t g_joy_cy = 512;
 static uint16_t g_prev_adc_x = 0xFFFFU;
 static uint16_t g_prev_adc_y = 0xFFFFU;
+static uint16_t g_live_adc_x = 512;
+static uint16_t g_live_adc_y = 512;
+static uint32_t g_ddr_mbps = 0;
+static bool     g_overvolt_warn = false;
+static uint32_t g_snapshot_seq = 0;
 static uint32_t g_last_sec_drawn = 0xFFFFFFFFU;
 static uint32_t g_last_presses_drawn = 0xFFFFFFFFU;
+
+/* Runtime OTA State (USB 0xEF + Wi-Fi Gateway + Hardware UART2 Bluetooth/Wi-Fi Stream) */
+static uint32_t g_ota_generation = 0;
+static uint8_t  g_ota_boot_transport = OTA_TRANS_RAMBOOT;
+static bool     g_ota_active = false;
+static bool     g_ota_commit_ready = false;
+static uint8_t  g_ota_pending_transport = OTA_TRANS_USB;
+static uint32_t g_ota_total_len = 0;
+static uint32_t g_ota_write_off = 0;
+static uint32_t g_ota_expected_crc = 0;
+static uint32_t g_ota_last_crc = 0;
+static uint8_t  g_ota_last_err = 0;
+static uint32_t g_ota_last_ui_pct = 0xFFFFFFFFU;
+
+/* Hardware UART2 RVOT framing state machine */
+static uint8_t  g_uart_hdr[16];
+static uint8_t  g_uart_hdr_pos = 0;
+static bool     g_uart_in_payload = false;
+static uint64_t g_uart_last_byte_us = 0;
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;          /* "OTAH" */
+    uint32_t generation;
+    uint32_t transport;
+    uint32_t payload_bytes;
+    uint32_t payload_crc32;
+    uint32_t record_crc32;   /* rk_crc32 over first 20 bytes */
+} poc_ota_handoff_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t header_bytes;
+    uint16_t width;
+    uint16_t height;
+    uint32_t pixel_bytes;
+    uint32_t frame_seq;
+    uint32_t uptime_ms;
+    uint16_t adc_x;
+    uint16_t adc_y;
+    uint16_t joy_cx;
+    uint16_t joy_cy;
+    uint32_t btn1_count;
+    uint32_t btn2_count;
+    uint32_t ddr_mbps;
+    uint8_t  btn1_down;
+    uint8_t  btn2_down;
+    uint8_t  led1_on;
+    uint8_t  led2_on;
+    uint8_t  rgb_idx;
+    uint8_t  rainbow_auto;
+    uint8_t  overvolt_warn;
+    uint8_t  ota_transport;
+    uint32_t snapshot_count;
+    uint32_t ota_generation;
+    uint8_t  pad[512 - 60];
+} poc_fb_header_t;
+
+_Static_assert(sizeof(poc_fb_header_t) == 512U, "poc_fb_header_t must be 512 bytes");
 
 typedef struct {
     uint8_t r, g, b;
@@ -554,6 +665,15 @@ static void lcd_fill_rect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t c
     if (y0 + h0 > LCD_H) h0 = LCD_H - y0;
     if (w0 <= 0 || h0 <= 0) return;
 
+    /* Mirror rectangle into live DDR2 RGB565 shadow framebuffer */
+    uint16_t * const fb = (uint16_t *)(uintptr_t)FB_LIVE_BASE;
+    for (int32_t ry = y0; ry < y0 + h0; ry++) {
+        uint16_t *row_ptr = &fb[ry * LCD_W + x0];
+        for (int32_t rx = 0; rx < w0; rx++) {
+            row_ptr[rx] = color;
+        }
+    }
+
     lcd_set_window((uint16_t)x0, (uint16_t)y0, (uint16_t)(x0 + w0 - 1), (uint16_t)(y0 + h0 - 1));
     lcd_cs(false);
     lcd_dc(true);
@@ -579,6 +699,7 @@ static void lcd_draw_char(int16_t x, int16_t y, char c, uint16_t fg, uint16_t bg
     int32_t gh = 8 * (int32_t)scale;
     if (x < 0 || y < 0 || (int32_t)x + gw > LCD_W || (int32_t)y + gh > LCD_H) return;
 
+    uint16_t * const fb = (uint16_t *)(uintptr_t)FB_LIVE_BASE;
     lcd_set_window((uint16_t)x, (uint16_t)y, (uint16_t)((int32_t)x + gw - 1), (uint16_t)((int32_t)y + gh - 1));
     lcd_cs(false);
     lcd_dc(true);
@@ -586,8 +707,14 @@ static void lcd_draw_char(int16_t x, int16_t y, char c, uint16_t fg, uint16_t bg
     for (uint8_t row = 0; row < 8U; row++) {
         uint8_t bits = glyph[row];
         for (uint8_t sy = 0; sy < scale; sy++) {
+            int32_t py = (int32_t)y + (int32_t)row * (int32_t)scale + (int32_t)sy;
+            uint16_t *fb_row = &fb[py * LCD_W + (int32_t)x];
             for (uint8_t col = 0; col < 8U; col++) {
                 uint16_t px = ((bits >> (7U - col)) & 1U) ? fg : bg;
+                int32_t px_off = (int32_t)col * (int32_t)scale;
+                for (uint8_t sx = 0; sx < scale; sx++) {
+                    fb_row[px_off + (int32_t)sx] = px;
+                }
                 lcd_spi_tx16_repeat(px, scale);
             }
         }
@@ -784,6 +911,75 @@ static void draw_joystick_dot(uint16_t adc_x, uint16_t adc_y, bool force)
     }
 }
 
+static const char *ota_transport_badge(uint8_t trans)
+{
+    if (trans == OTA_TRANS_USB)       return "USB-OTA";
+    if (trans == OTA_TRANS_WIFI)      return "WIF-OTA";
+    if (trans == OTA_TRANS_BLUETOOTH) return "BT-OTA ";
+    return "RAMBOOT";
+}
+
+static uint32_t rk_crc32_calc(const uint8_t *buf, uint32_t len)
+{
+    uint32_t crc = 0U;
+    for (uint32_t i = 0; i < len; i++) {
+        crc ^= ((uint32_t)buf[i] << 24);
+        for (uint8_t b = 0; b < 8U; b++) {
+            if (crc & 0x80000000U) {
+                crc = (crc << 1) ^ 0x04C10DB7U;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    return crc;
+}
+
+static void load_ota_handoff_state(void)
+{
+    const poc_ota_handoff_t *h = (const poc_ota_handoff_t *)(uintptr_t)OTA_HANDOFF_BASE;
+    if (h->magic == OTA_MAGIC_OTAH) {
+        uint32_t check = rk_crc32_calc((const uint8_t *)h, 20U);
+        if (check == h->record_crc32 && h->transport <= OTA_TRANS_BLUETOOTH) {
+            g_ota_generation = h->generation;
+            g_ota_boot_transport = (uint8_t)h->transport;
+            g_ota_last_crc = h->payload_crc32;
+            return;
+        }
+    }
+    g_ota_generation = 0U;
+    g_ota_boot_transport = OTA_TRANS_RAMBOOT;
+}
+
+static void store_ota_handoff_state(uint32_t gen, uint8_t trans, uint32_t bytes, uint32_t pay_crc)
+{
+    poc_ota_handoff_t *h = (poc_ota_handoff_t *)(uintptr_t)OTA_HANDOFF_BASE;
+    h->magic = OTA_MAGIC_OTAH;
+    h->generation = gen;
+    h->transport = (uint32_t)trans;
+    h->payload_bytes = bytes;
+    h->payload_crc32 = pay_crc;
+    h->record_crc32 = rk_crc32_calc((const uint8_t *)h, 20U);
+}
+
+static void uart2_ota_init_pins(void)
+{
+    /* Pin 1 (GP0 = GPIO1_B2 -> UART2_TX_M1 func 2) & Pin 2 (GP1 = GPIO1_B3 -> UART2_RX_M1 func 2) */
+    MMIO32(IOC_GPIO1B_PULL) = (0x3U << (6U + 16U)) | (0x1U << 6U); /* Pull-up on RX so floating pin stays idle */
+    MMIO32(IOC_GPIO1B_IOMUX_L) = (0xFFU << (8U + 16U)) | (0x22U << 8U);
+}
+
+static void uart2_puts(const char *s)
+{
+    while (*s) {
+        uint32_t guard = 40000U;
+        while (((MMIO32(UART2_BASE + UART_USR) & UART_USR_TFNF) == 0U) && guard-- > 0U) {
+            __asm__ volatile("nop");
+        }
+        MMIO32(UART2_BASE + UART_RBR_THR) = (uint32_t)(uint8_t)(*s++);
+    }
+}
+
 static void draw_initial_dashboard(uint32_t ddr_mbps, bool ddr_ok, bool overvolt_warn)
 {
     lcd_fill_rect(0, 0, LCD_W, LCD_H, COL_BG);
@@ -792,7 +988,8 @@ static void draw_initial_dashboard(uint32_t ddr_mbps, bool ddr_ok, bool overvolt
     lcd_fill_rect(0, 0, LCD_W, 44, COL_HEADER);
     lcd_draw_str(16, 10, "LUCKFOX PICO RV1103", COL_WHITE, COL_HEADER, 1);
     lcd_draw_str(16, 26, "x LAFVIN PICO DEV KIT", COL_GOLD, COL_HEADER, 1);
-    lcd_draw_str(248, 18, "RAMBOOT", COL_ACCENT, COL_HEADER, 1);
+    lcd_draw_str(248, 18, ota_transport_badge(g_ota_boot_transport),
+                 (g_ota_boot_transport == OTA_TRANS_WIFI) ? COL_GOLD : COL_ACCENT, COL_HEADER, 1);
 
     /* Hero HELLO WORLD! Banner: panel x=10..309 (w=300), text 12*24=288px @ x=16..303 */
     lcd_fill_rect(10, 54, 300, 86, COL_PANEL);
@@ -831,14 +1028,137 @@ static void draw_initial_dashboard(uint32_t ddr_mbps, bool ddr_ok, bool overvolt
     lcd_draw_str(26, 448, "UPTIME:    0s  PRESSES:   0", COL_GOLD, COL_PANEL, 1);
 }
 
-/* ---- Main Entry Hook (called from usbplug idle loop) ---- */
-void poc_poll_tick(void)
+static void draw_ota_progress_strip(uint32_t written, uint32_t total, uint8_t trans)
+{
+    if (total == 0U) return;
+    uint32_t pct = (written * 100U) / total;
+    if (pct > 100U) pct = 100U;
+    if (pct == g_ota_last_ui_pct && written != total) return;
+    g_ota_last_ui_pct = pct;
+
+    lcd_fill_rect(10, 146, 300, 18, COL_PANEL);
+    int16_t bar_w = (int16_t)((pct * 296U) / 100U);
+    if (bar_w > 0) {
+        lcd_fill_rect(12, 148, bar_w, 14, COL_HEADER);
+    }
+    lcd_draw_str(18, 151, "OTA RX:", COL_WHITE, COL_HEADER, 1);
+    lcd_draw_str(82, 151, ota_transport_badge(trans), COL_GOLD, COL_HEADER, 1);
+}
+
+static uint32_t prepare_hotswap_trampoline(void)
+{
+    uint32_t aligned = (g_ota_total_len + 3U) & ~3U;
+    store_ota_handoff_state(g_ota_generation + 1U, g_ota_pending_transport, g_ota_total_len, g_ota_expected_crc);
+
+    lcd_fill_rect(10, 146, 300, 18, COL_HEADER);
+    lcd_draw_str(24, 151, "APPLYING LIVE OTA HOT-SWAP...", COL_WHITE, COL_HEADER, 1);
+    buzzer_tone(1046U, 22U);
+
+    const uint8_t *t_src = (const uint8_t *)(uintptr_t)_poc_ota_tramp_start;
+    const uint8_t *t_end = (const uint8_t *)(uintptr_t)_poc_ota_tramp_end;
+    uint32_t tramp_bytes = (uint32_t)(uintptr_t)(t_end - t_src);
+    uint8_t *t_dst = (uint8_t *)(uintptr_t)OTA_TRAMP_BASE;
+    for (uint32_t i = 0; i < tramp_bytes; i++) {
+        t_dst[i] = t_src[i];
+    }
+    MMIO32(OTA_TRAMP_END_SLOT) = 0x03500000U + aligned;
+
+    uint32_t zero = 0U;
+    __asm__ volatile(
+        "dsb sy\n"
+        "mcr p15, 0, %0, c7, c5, 0\n"
+        "mcr p15, 0, %0, c7, c5, 6\n"
+        "dsb sy\n"
+        "isb sy\n"
+        : : "r"(zero) : "memory"
+    );
+    return OTA_TRAMP_BASE;
+}
+
+static void poll_uart2_wireless_ota(uint64_t now_us)
+{
+    /* Auto-reset partial UART frame after 2.0s idle gap */
+    if ((g_uart_hdr_pos > 0U || g_uart_in_payload) && (now_us - g_uart_last_byte_us) > 2000000ULL) {
+        g_uart_hdr_pos = 0U;
+        g_uart_in_payload = false;
+        g_ota_active = false;
+    }
+
+    uint32_t budget = 2048U;
+    while (((MMIO32(UART2_BASE + UART_USR) & UART_USR_RFNE) != 0U) && budget-- > 0U) {
+        uint8_t b = (uint8_t)(MMIO32(UART2_BASE + UART_RBR_THR) & 0xFFU);
+        g_uart_last_byte_us = now_us;
+
+        if (!g_uart_in_payload) {
+            /* Sync on "RVOT" 4-byte magic */
+            static const uint8_t magic[4] = { 'R', 'V', 'O', 'T' };
+            if (g_uart_hdr_pos < 4U) {
+                if (b == magic[g_uart_hdr_pos]) {
+                    g_uart_hdr[g_uart_hdr_pos++] = b;
+                } else {
+                    g_uart_hdr_pos = (b == 'R') ? 1U : 0U;
+                    if (g_uart_hdr_pos == 1U) g_uart_hdr[0] = 'R';
+                }
+            } else {
+                g_uart_hdr[g_uart_hdr_pos++] = b;
+                if (g_uart_hdr_pos == 16U) {
+                    uint32_t total = (uint32_t)g_uart_hdr[4] | ((uint32_t)g_uart_hdr[5] << 8)
+                                   | ((uint32_t)g_uart_hdr[6] << 16) | ((uint32_t)g_uart_hdr[7] << 24);
+                    uint32_t crc   = (uint32_t)g_uart_hdr[8] | ((uint32_t)g_uart_hdr[9] << 8)
+                                   | ((uint32_t)g_uart_hdr[10] << 16) | ((uint32_t)g_uart_hdr[11] << 24);
+                    uint8_t trans  = g_uart_hdr[12];
+                    if (total >= 16U && total <= OTA_MAX_BYTES) {
+                        g_ota_total_len = total;
+                        g_ota_expected_crc = crc;
+                        g_ota_pending_transport = (trans >= 1U && trans <= 3U) ? trans : OTA_TRANS_BLUETOOTH;
+                        g_ota_write_off = 0U;
+                        g_ota_active = true;
+                        g_ota_last_err = 0U;
+                        g_ota_last_ui_pct = 0xFFFFFFFFU;
+                        g_uart_in_payload = true;
+                        uart2_puts("RVOT:RDY\n");
+                    } else {
+                        g_uart_hdr_pos = 0U;
+                        uart2_puts("RVOT:ERR_LEN\n");
+                    }
+                }
+            }
+        } else {
+            uint8_t *stage = (uint8_t *)(uintptr_t)OTA_STAGE_BASE;
+            stage[g_ota_write_off++] = b;
+            if ((g_ota_write_off & 0x3FFU) == 0U || g_ota_write_off == g_ota_total_len) {
+                draw_ota_progress_strip(g_ota_write_off, g_ota_total_len, g_ota_pending_transport);
+            }
+            if (g_ota_write_off >= g_ota_total_len) {
+                g_uart_in_payload = false;
+                g_uart_hdr_pos = 0U;
+                g_ota_active = false;
+                uint32_t calc = rk_crc32_calc(stage, g_ota_total_len);
+                uint32_t first_word = (uint32_t)stage[0] | ((uint32_t)stage[1] << 8)
+                                    | ((uint32_t)stage[2] << 16) | ((uint32_t)stage[3] << 24);
+                g_ota_last_crc = calc;
+                if (calc == g_ota_expected_crc && (first_word & 0xFF000000U) == 0xEA000000U) {
+                    uart2_puts("RVOT:OK\n");
+                    g_ota_commit_ready = true;
+                } else {
+                    g_ota_last_err = 2U;
+                    uart2_puts("RVOT:ERR_CRC\n");
+                }
+            }
+        }
+    }
+}
+
+/* ---- Main Entry Hook (called from usbplug idle loop; returns 0 or OTA trampoline addr) ---- */
+uint32_t poc_poll_tick(void)
 {
     if (!g_initialized) {
         g_initialized = true;
         enable_icache_and_bp();
         g_boot_us = monotonic_us64();
         calibrate_delay_loop();
+        load_ota_handoff_state();
+        uart2_ota_init_pins();
 
         /* 1. Configure IOMUX for digital peripherals (Pins 31/32 SARADC & SDMMC GPIO3_A6/A7 untouched) */
         rk_iomux_set_gpio(1U, LCD_PIN_CLK);
@@ -886,9 +1206,13 @@ void poc_poll_tick(void)
         uint16_t jy = saradc_read_ch(1U, 512U);
         g_joy_raw_x0 = jx;
         g_joy_raw_y0 = jy;
+        g_live_adc_x = jx;
+        g_live_adc_y = jy;
         g_joy_cx = (jx < 64U) ? 64U : ((jx > 995U) ? 995U : jx);
         g_joy_cy = (jy < 64U) ? 64U : ((jy > 995U) ? 995U : jy);
         bool overvolt_warn = (jx > 850U || jy > 850U);
+        g_ddr_mbps = ddr_mbps;
+        g_overvolt_warn = overvolt_warn;
 
         /* 4. Initialize Sitronix ST7796U 3.5" TFT and paint HELLO WORLD dashboard */
         st7796_init_panel();
@@ -919,16 +1243,31 @@ void poc_poll_tick(void)
         if (overvolt_warn) {
             USBPLUG_PRINTF("SAFETY WARN: ADC >1.50V! Add 10k+10k divider on Pins 31/32; avoid 3.3V max!\n");
         }
+        USBPLUG_PRINTF("OTA ENGINE : READY (USB 0xEF + Wi-Fi HTTP + BT/Wi-Fi UART2 GP0/GP1) GEN=%d\n",
+                       g_ota_generation);
         USBPLUG_PRINTF("==================================================\n");
 
         g_last_tick_us = monotonic_us64();
-        return;
+        return 0U;
+    }
+
+    /* Execute pending CRC-32 verified OTA hot-swap once USB CSW TX reaches idle (state == 0) */
+    if (g_ota_commit_ready && (*(volatile uint8_t *)(uintptr_t)USBPLUG_STATE_ADDR == 0U)) {
+        g_ota_commit_ready = false;
+        return prepare_hotswap_trampoline();
+    }
+
+    /* Non-blocking drain of Hardware UART2 RX FIFO for direct Bluetooth / Wi-Fi UART OTA streams */
+    uint64_t now = monotonic_us64();
+    poll_uart2_wireless_ota(now);
+
+    if (g_ota_active && (g_ota_write_off & 0x3FFU) == 0U) {
+        draw_ota_progress_strip(g_ota_write_off, g_ota_total_len, g_ota_pending_transport);
     }
 
     /* Non-blocking ~30 Hz UI refresh so RockUSB stays responsive between frames */
-    uint64_t now = monotonic_us64();
     if ((now - g_last_tick_us) < 33000ULL) {
-        return;
+        return 0U;
     }
     g_last_tick_us = now;
     g_frame++;
@@ -992,6 +1331,8 @@ void poc_poll_tick(void)
     /* Update live 2D Joystick position (only redraws on movement) */
     uint16_t jx = saradc_read_ch(0U, g_joy_cx);
     uint16_t jy = saradc_read_ch(1U, g_joy_cy);
+    g_live_adc_x = jx;
+    g_live_adc_y = jy;
     draw_joystick_dot(jx, jy, false);
 
     /* Update monotonic uptime & total button press counter */
@@ -1012,4 +1353,200 @@ void poc_poll_tick(void)
         u32_to_dec(total_presses, pnum, sizeof(pnum), 3);
         lcd_draw_str(218, 448, pnum, COL_ACCENT, COL_PANEL, 1);
     }
+    return 0U;
+}
+
+/* ---- RockUSB Custom CBW 0xEE: Tear-Free DDR2 Framebuffer Snapshot & DMA Stream ---- */
+static uint32_t read_le32_unaligned(const volatile uint8_t *p)
+{
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+static void capture_fb_export_snapshot(void)
+{
+    poc_fb_header_t *hdr = (poc_fb_header_t *)(uintptr_t)FB_SNAP_BASE;
+    uint32_t *hdr_words = (uint32_t *)(uintptr_t)FB_SNAP_BASE;
+    for (uint32_t i = 0; i < (FB_HEADER_BYTES / 4U); i++) {
+        hdr_words[i] = 0U;
+    }
+
+    uint64_t now = g_initialized ? monotonic_us64() : 0ULL;
+    uint32_t up_ms = (now >= g_boot_us) ? (uint32_t)((now - g_boot_us) / 1000ULL) : 0U;
+    g_snapshot_seq++;
+
+    hdr->magic          = FB_MAGIC_RVFB;
+    hdr->version        = 1U;
+    hdr->header_bytes   = (uint16_t)FB_HEADER_BYTES;
+    hdr->width          = (uint16_t)LCD_W;
+    hdr->height         = (uint16_t)LCD_H;
+    hdr->pixel_bytes    = FB_PIXEL_BYTES;
+    hdr->frame_seq      = g_frame;
+    hdr->uptime_ms      = up_ms;
+    hdr->adc_x          = g_live_adc_x;
+    hdr->adc_y          = g_live_adc_y;
+    hdr->joy_cx         = g_joy_cx;
+    hdr->joy_cy         = g_joy_cy;
+    hdr->btn1_count     = g_btn1_count;
+    hdr->btn2_count     = g_btn2_count;
+    hdr->ddr_mbps       = g_ddr_mbps;
+    hdr->btn1_down      = g_btn1_prev ? 1U : 0U;
+    hdr->btn2_down      = g_btn2_prev ? 1U : 0U;
+    hdr->led1_on        = g_led1_on ? 1U : 0U;
+    hdr->led2_on        = g_led2_on ? 1U : 0U;
+    hdr->rgb_idx        = g_rgb_idx;
+    hdr->rainbow_auto   = g_rainbow_auto ? 1U : 0U;
+    hdr->overvolt_warn  = g_overvolt_warn ? 1U : 0U;
+    hdr->ota_transport  = g_ota_boot_transport;
+    hdr->snapshot_count = g_snapshot_seq;
+    hdr->ota_generation = g_ota_generation;
+
+    const uint32_t *src = (const uint32_t *)(uintptr_t)FB_LIVE_BASE;
+    uint32_t *dst = (uint32_t *)(uintptr_t)(FB_SNAP_BASE + FB_HEADER_BYTES);
+    for (uint32_t i = 0; i < (FB_PIXEL_BYTES / 4U); i++) {
+        dst[i] = src[i];
+    }
+    __asm__ volatile("dsb sy" : : : "memory");
+}
+
+static int handle_ota_cbw(const volatile uint8_t *cbw)
+{
+    uint32_t xfer_len = read_le32_unaligned(&cbw[8]);
+    if (xfer_len != OTA_STATUS_BYTES) {
+        return 0;
+    }
+
+    uint8_t subcmd = cbw[16];
+    uint8_t ok = 1U;
+
+    if (subcmd == 0x01U) { /* OTA_SUB_BEGIN */
+        uint32_t total_len = read_le32_unaligned(&cbw[17]);
+        uint8_t trans      = cbw[21];
+        uint32_t crc_hi    = (uint32_t)cbw[22] | ((uint32_t)cbw[23] << 8);
+        uint32_t crc_lo    = (uint32_t)cbw[24] | ((uint32_t)cbw[25] << 8);
+        if (total_len >= 16U && total_len <= OTA_MAX_BYTES) {
+            g_ota_total_len = total_len;
+            g_ota_expected_crc = (crc_hi << 16) | crc_lo;
+            g_ota_pending_transport = (trans >= 1U && trans <= 3U) ? trans : OTA_TRANS_USB;
+            g_ota_write_off = 0U;
+            g_ota_active = true;
+            g_ota_commit_ready = false;
+            g_ota_last_err = 0U;
+            g_ota_last_ui_pct = 0xFFFFFFFFU;
+        } else {
+            ok = 0U;
+            g_ota_last_err = 1U;
+        }
+    } else if ((subcmd & 0x80U) != 0U) { /* OTA_SUB_CHUNK (1..14 payload bytes in cbw[17..30]) */
+        uint32_t chunk_len = (uint32_t)(subcmd & 0x7FU);
+        if (!g_ota_active || chunk_len == 0U || chunk_len > 14U || (g_ota_write_off + chunk_len) > g_ota_total_len) {
+            ok = 0U;
+            g_ota_last_err = 3U;
+        } else {
+            /* Undo usbplug 0x0300689e in-place byte-swap on [17..20] and [22..23] */
+            uint8_t raw14[14];
+            raw14[0] = cbw[20]; raw14[1] = cbw[19]; raw14[2] = cbw[18]; raw14[3] = cbw[17];
+            raw14[4] = cbw[21];
+            raw14[5] = cbw[23]; raw14[6] = cbw[22];
+            for (uint32_t k = 7U; k < 14U; k++) {
+                raw14[k] = cbw[17U + k];
+            }
+            uint8_t *stage = (uint8_t *)(uintptr_t)OTA_STAGE_BASE;
+            for (uint32_t k = 0U; k < chunk_len; k++) {
+                stage[g_ota_write_off++] = raw14[k];
+            }
+        }
+    } else if (subcmd == 0x03U) { /* OTA_SUB_COMMIT */
+        if (!g_ota_active || g_ota_write_off != g_ota_total_len) {
+            ok = 0U;
+            g_ota_last_err = 4U;
+        } else {
+            const uint8_t *stage = (const uint8_t *)(uintptr_t)OTA_STAGE_BASE;
+            uint32_t calc = rk_crc32_calc(stage, g_ota_total_len);
+            uint32_t first_word = read_le32_unaligned(stage);
+            g_ota_last_crc = calc;
+            g_ota_active = false;
+            if (calc == g_ota_expected_crc && (first_word & 0xFF000000U) == 0xEA000000U) {
+                g_ota_commit_ready = true;
+            } else {
+                ok = 0U;
+                g_ota_last_err = 5U;
+            }
+        }
+    } else if (subcmd == 0x04U) { /* OTA_SUB_STATUS */
+        ok = 1U;
+    } else {
+        return 0;
+    }
+
+    uint32_t *st32 = (uint32_t *)(uintptr_t)OTA_STATUS_BASE;
+    for (uint32_t i = 0; i < (OTA_STATUS_BYTES / 4U); i++) {
+        st32[i] = 0U;
+    }
+    st32[0] = OTA_MAGIC_RVOS;
+    st32[1] = (uint32_t)ok | ((uint32_t)g_ota_last_err << 8)
+            | ((uint32_t)(g_ota_active ? 1U : 0U) << 16)
+            | ((uint32_t)g_ota_boot_transport << 24);
+    st32[2] = g_ota_write_off;
+    st32[3] = g_ota_total_len;
+    st32[4] = g_ota_expected_crc;
+    st32[5] = g_ota_last_crc;
+    st32[6] = g_ota_generation;
+    __asm__ volatile("dsb sy" : : : "memory");
+
+    USBPLUG_PREPARE_CSW(0U, OTA_STATUS_BYTES);
+    MMIO32(USBPLUG_XFER_COUNT) = 0U;
+    USBPLUG_BULK_SEND(OTA_STATUS_BYTES, (const void *)(uintptr_t)OTA_STATUS_BASE);
+    *(volatile uint8_t *)(uintptr_t)USBPLUG_STATE_ADDR = 8U;
+    return 1;
+}
+
+int poc_handle_usb_cbw(void)
+{
+    if (!g_initialized) {
+        return 0;
+    }
+    const volatile uint8_t *cbw = (const volatile uint8_t *)(uintptr_t)USBPLUG_CBW_ADDR;
+    if (read_le32_unaligned(&cbw[0]) != 0x43425355U) { /* "USBC" */
+        return 0;
+    }
+    if ((cbw[12] & 0x80U) == 0U) { /* Must be Device-to-Host Bulk IN */
+        return 0;
+    }
+    if (cbw[15] == CMD_OTA_PACKET) {
+        return handle_ota_cbw(cbw);
+    }
+    if (cbw[15] != CMD_READ_FRAMEBUF) {
+        return 0;
+    }
+
+    /* Note: usbplug 0x0300689e pre-swaps CBW[17..20] (LBA) and CBW[22..23] (count) into little-endian! */
+    uint32_t start_sector = read_le32_unaligned(&cbw[17]);
+    uint32_t sector_count = (uint32_t)cbw[22] | ((uint32_t)cbw[23] << 8);
+    uint32_t xfer_len     = read_le32_unaligned(&cbw[8]);
+
+    if (sector_count == 0U || sector_count > (FB_MAX_CHUNK_BYTES / 512U)) {
+        return 0;
+    }
+    uint32_t total_sectors = FB_EXPORT_BYTES / 512U; /* 601 sectors */
+    if (start_sector >= total_sectors || sector_count > (total_sectors - start_sector)) {
+        return 0;
+    }
+    uint32_t req_len = sector_count * 512U;
+    if (xfer_len != req_len) {
+        return 0;
+    }
+
+    if (start_sector == 0U) {
+        capture_fb_export_snapshot();
+    }
+
+    uint32_t offset = start_sector * 512U;
+    USBPLUG_PREPARE_CSW(0U, req_len);
+    MMIO32(USBPLUG_XFER_COUNT) = 0U;
+    USBPLUG_BULK_SEND(req_len, (const void *)(uintptr_t)(FB_SNAP_BASE + offset));
+    *(volatile uint8_t *)(uintptr_t)USBPLUG_STATE_ADDR = 8U;
+    return 1;
 }
