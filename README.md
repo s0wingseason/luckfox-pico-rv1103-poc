@@ -86,3 +86,26 @@ python3 scripts/patch_usbplug.py
 # Run full verification & regression test suite
 python3 tests/test_poc.py
 ```
+
+---
+
+## 6. 1 Hz Live Screen-to-HTTP Streamer & Multi-Transport Zero-Reboot OTA
+
+- **1 Hz Live Screen-to-HTTP Streamer (`scripts/screen_stream.py`):**
+  - Every pixel drawn to the `320×480` `ST7796U` TFT mirrors into a live DDR2 RGB565 framebuffer (`0x03580000`) with tear-free DMA snapshots (`0x03600000`, RockUSB opcode `0xEE`).
+  - Streams 24-bit PNG screenshots every `1.0s` over HTTP (`POST /api/screenshot`), serving a live browser dashboard (`/`), `/latest.png`, and `/telemetry.json` on port `8787`:
+    ```bash
+    .venv/bin/python3 scripts/screen_stream.py --host 0.0.0.0 --port 8787 --interval 1.0
+    ```
+- **Hard Firmware Multi-Transport OTA Hot-Swap (`scripts/ota_push.py`):**
+  - Stages incoming firmware at `0x03700000`, verifies Rockchip `0x04C10DB7` CRC-32 on the Cortex-A7, and atomically hot-swaps `0x03500000` via an ARMv7 cache-coherent trampoline (`0x03780000`) in `<0.6s` without dropping USB:
+    ```bash
+    # USB zero-reboot hot-swap (or add --full-loader for cold Maskrom LDR push)
+    .venv/bin/python3 scripts/ota_push.py --transport usb --firmware poc/build/hello_lafvin.bin
+
+    # Wi-Fi / LAN HTTP OTA push
+    .venv/bin/python3 scripts/ota_push.py --transport wifi --wifi-url http://127.0.0.1:8787/api/ota
+
+    # Bluetooth SPP / BLE-UART stream directly into RV1103 Hardware UART2 (Pins 1 & 2 = GP0/GP1)
+    .venv/bin/python3 scripts/ota_push.py --transport bluetooth --bt-port /dev/cu.HC-05
+    ```
