@@ -248,7 +248,7 @@ def main() -> int:
     ap.add_argument("--transport", choices=("usb", "wifi", "bluetooth"), default="usb", help="Target update transport")
     ap.add_argument("--firmware", type=Path, default=DEFAULT_FIRMWARE, help="Path to raw `hello_lafvin.bin` (or `LDR` with --full-loader)")
     ap.add_argument("--full-loader", action="store_true", help="USB only: push full Rockchip LDR container via Maskrom reset")
-    ap.add_argument("--wifi-url", default="http://127.0.0.1:8765/api/ota", help="Wi-Fi / LAN HTTP OTA endpoint URL")
+    ap.add_argument("--wifi-url", default="http://127.0.0.1:8787/api/ota", help="Wi-Fi / LAN HTTP OTA endpoint URL")
     ap.add_argument("--bt-port", default="", help="Bluetooth serial port (e.g. /dev/cu.HC-05 or /dev/cu.JDY-31-SPP)")
     ap.add_argument("--bt-baud", type=int, default=115200, help="Bluetooth UART baud rate (default: 115200)")
     args = ap.parse_args()

@@ -431,10 +431,14 @@ def _open_rockusb_endpoints():
     return usb.util, dev, intf, ep_out, ep_in
 
 
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="1 Hz USB-to-HTTP Screenshot Streamer for Luckfox Pico RV1103")
     ap.add_argument("--host", default="127.0.0.1", help="Local HTTP bind address (default: 127.0.0.1)")
-    ap.add_argument("--port", type=int, default=8765, help="Local HTTP port (default: 8765)")
+    ap.add_argument("--port", type=int, default=8787, help="Local HTTP port (default: 8787)")
     ap.add_argument("--post-url", default="", help="Override HTTP POST target URL (default: http://<host>:<port>/api/screenshot)")
     ap.add_argument("--interval", type=float, default=1.0, help="Screenshot interval in seconds (default: 1.0)")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Directory for latest.png & telemetry.json")
@@ -461,7 +465,7 @@ def main() -> int:
             return res
 
     if not args.no_server:
-        server = ThreadingHTTPServer((args.host, args.port), make_http_handler(store, ota_callback=handle_live_ota))
+        server = ReusableThreadingHTTPServer((args.host, args.port), make_http_handler(store, ota_callback=handle_live_ota))
         actual_port = server.server_address[1]
         t = threading.Thread(target=server.serve_forever, daemon=True)
         t.start()
